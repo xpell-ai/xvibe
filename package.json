@@ -1,14 +1,12 @@
 {
   "name": "@xpell/vibe",
-  "version": "2.0.5",
+  "version": "2.0.7",
   "publishConfig": {
     "access": "public"
   },
   "description": "XVibe server-side generation, planning, intent, and structured editing module for Xpell.",
   "files": [
     "dist",
-    "src",
-    "types",
     "docs"
   ],
   "exports": {
@@ -45,6 +43,7 @@
       ]
     }
   },
+  "sideEffects": false,
   "main": "./dist/index.js",
   "module": "./dist/index.js",
   "scripts": {
@@ -62,8 +61,13 @@
         "_scope": "package",
         "_runtime": "node",
         "_description": "Build-only verification because no package test script exists.",
-        "_profiles": ["xpell-vibe.package"],
-        "_tags": ["package", "build"],
+        "_profiles": [
+          "xpell-vibe.package"
+        ],
+        "_tags": [
+          "package",
+          "build"
+        ],
         "_entry": {
           "_type": "build",
           "_script": "build"
@@ -77,8 +81,12 @@
         "_scope": "package",
         "_runtime": "node",
         "_description": "Verifies package metadata and declared local entries without publishing or network checks.",
-        "_profiles": ["xpell-vibe.package"],
-        "_tags": ["package-check"],
+        "_profiles": [
+          "xpell-vibe.package"
+        ],
+        "_tags": [
+          "package-check"
+        ],
         "_entry": {
           "_type": "package-check",
           "_check": "package"
@@ -89,29 +97,34 @@
       {
         "_id": "xpell-vibe.package",
         "_title": "@xpell/vibe package verification",
-        "_includes": ["xpell-vibe.*"],
-        "_tags": ["package", "build-only"]
+        "_includes": [
+          "xpell-vibe.*"
+        ],
+        "_tags": [
+          "package",
+          "build-only"
+        ]
       }
     ]
   },
-  "author": "Tamir Fridman <tamir@aimeverse.com> (https://github.com/fridman-tamir)",
+  "author": "Tamir Fridman <fridman.tamir@gmail.com> (https://github.com/fridman-tamir)",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/xpell-ai/xvibe.git"
   },
-  "peerDependencies": {
-    "@xpell/core": "^2.0.5"
-  },
   "dependencies": {
-    "@xpell/node-core": "^2.0.5"
+    "@xpell/node-core": "^2.0.7"
+  },
+  "peerDependencies": {
+    "@xpell/core": "^2.0.7"
   },
   "devDependencies": {
-    "@types/node": "^14.18.63",
-    "@xpell/core": "^2.0.5",
-    "typescript": "^4.9.5"
+    "@types/node": "^26.2.0",
+    "typescript": "^7.0.2",
+    "@xpell/core": "^2.0.7"
   },
   "engines": {
-    "node": ">=14.0.0"
+    "node": ">=22.0.0"
   }
 }

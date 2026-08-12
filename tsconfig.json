@@ -5,7 +5,7 @@
     "module": "ES2022",
     "rootDir": "./src",
     "outDir": "./dist",
-    "moduleResolution": "node",
+    "moduleResolution": "bundler",
     "types": ["node"],
     "declaration": true,
     "declarationMap": true,
