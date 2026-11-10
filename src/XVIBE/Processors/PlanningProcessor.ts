@@ -29,6 +29,9 @@ import {
   type XVibeInitialSemanticTraits,
 } from "../InitialSemanticGrammar.js";
 import {
+  resolve_xvibe_planner_version,
+} from "../InitialPlanningVersion.js";
+import {
   select_xvibe_adaptive_initial_planning_questions,
 } from "../InitialPlanningQuestionSelection.js";
 import {
@@ -1075,8 +1078,15 @@ export class PlanningProcessor implements XVibeIntentProcessor {
     const questions = question_selection._questions;
     const unanswered = question_selection._unanswered_required_question_ids;
     const first_question = question_selection._current_question;
+    const planner_version = resolve_xvibe_planner_version({
+      _runtime_context: request._runtime_context,
+      _metadata: request._metadata,
+    });
     const legacy_plan = {
       _type: "project-plan",
+      ...(planner_version._explicit
+        ? { _planner_version: planner_version._planner_version }
+        : {}),
       _stage: "planning",
       _domain: template._domain,
       _selected_app_type: template._selected_app_type,

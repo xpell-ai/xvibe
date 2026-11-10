@@ -22,6 +22,9 @@ const PROJECT_MEMORY_CONFIRMATION_FIELDS = [
   "_updated_at",
   "_proposed",
   "_confirmed_initial_plan",
+  "_confirmed_planner_version",
+  "_confirmed_application_plan_v2",
+  "_planner_v2_generation_handoff",
   "_semantic_generation_plan",
 ] as const;
 
@@ -150,12 +153,16 @@ export function create_xvibe_project_plan_confirmation_artifact_result(input: {
       : is_plain_json_object(memory._confirmed_initial_plan)
         ? memory._confirmed_initial_plan
         : undefined;
+  const is_v2_confirmation = memory._confirmed_planner_version === "v2" ||
+    (is_plain_json_object(plan) && plan._planner_version === "v2");
   const semantic_generation =
-    is_plain_json_object(memory._semantic_generation_plan)
-      ? memory._semantic_generation_plan
-      : is_plain_json_object(plan)
-        ? normalize_xvibe_confirmed_initial_plan_for_generation(plan)
-        : undefined;
+    is_v2_confirmation
+      ? undefined
+      : is_plain_json_object(memory._semantic_generation_plan)
+        ? memory._semantic_generation_plan
+        : is_plain_json_object(plan)
+          ? normalize_xvibe_confirmed_initial_plan_for_generation(plan)
+          : undefined;
   const semantic_plan =
     is_plain_json_object(semantic_generation) &&
     semantic_generation._ok === true &&
@@ -196,10 +203,31 @@ export function create_xvibe_project_plan_confirmation_artifact_result(input: {
 
   if (is_plain_json_object(plan) && is_json_compatible_value(plan)) {
     result._confirmed_initial_plan = clone_json(plan);
-    const readiness = canonical_confirmation_readiness(plan);
-    if (readiness) {
-      result._readiness = readiness;
+    const readiness = is_v2_confirmation
+      ? is_plain_json_object(memory._confirmed_application_plan_v2)
+        ? (memory._confirmed_application_plan_v2 as XVibeJsonObject)._readiness
+        : undefined
+      : canonical_confirmation_readiness(plan);
+    if (readiness !== undefined && is_json_compatible_value(readiness)) {
+      result._readiness = clone_json(readiness);
     }
+  }
+
+  if (
+    is_plain_json_object(memory._confirmed_application_plan_v2) &&
+    is_json_compatible_value(memory._confirmed_application_plan_v2)
+  ) {
+    result._confirmed_planner_version = "v2";
+    result._confirmed_application_plan_v2 =
+      clone_json(memory._confirmed_application_plan_v2);
+  }
+
+  if (
+    is_plain_json_object(memory._planner_v2_generation_handoff) &&
+    is_json_compatible_value(memory._planner_v2_generation_handoff)
+  ) {
+    result._planner_v2_generation_handoff =
+      clone_json(memory._planner_v2_generation_handoff);
   }
 
   if (is_plain_json_object(semantic_plan) && is_json_compatible_value(semantic_plan)) {

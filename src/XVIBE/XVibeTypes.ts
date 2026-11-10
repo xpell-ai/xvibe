@@ -1,3 +1,5 @@
+import type { XVibePlannerVersion } from "./InitialPlanningVersion.js";
+
 export type VibeSelectionArtifactType = "view" | "flow" | "entity" | "command";
 
 export type VibeArtifactType = "view" | "flow" | "entity" | "command";
@@ -74,9 +76,11 @@ export type XVibeResolvedTask = {
   _edit_old_class_name?: string;
   _edit_new_class_name?: string;
   _edit_style_property?: string;
+  _edit_style_object_path?: string;
   _edit_style_value?: string;
   _edit_styles?: Record<string, unknown>;
   _edit_property_name?: string;
+  _edit_property_path?: string;
   _edit_property_value?: unknown;
   _edit_interaction_scope?: "_on" | "_once";
   _edit_trigger?: string;
@@ -284,7 +288,8 @@ export type XVibeIntentArtifactRequestType =
   | "execution-graph"
   | "project-plan"
   | "capability-guidance"
-  | "mutation-plan";
+  | "mutation-plan"
+  | "runtime-repair";
 
 export interface XVibeIntentAction {
   _id: string;
@@ -323,6 +328,7 @@ export interface XVibeIntentResult {
 export interface XVibeIntentRuntimeContext {
   _app_id: string;
   _env: string;
+  _planner_version?: XVibePlannerVersion;
   _stage?: XVibeProjectMemory["_stage"];
   _active_view_id?: string;
   _current_view?: Record<string, any>;
@@ -345,6 +351,9 @@ export interface XVibeIntentRuntimeContext {
 
 export type XVibeProjectMemory = {
   _version: number;
+  _planner_version?: XVibePlannerVersion;
+  _initial_planner_version?: XVibePlannerVersion;
+  _confirmed_planner_version?: XVibePlannerVersion;
   _stage: "planning" | "building" | "review" | "completed";
   _vision: string;
   _goal: string;
@@ -356,6 +365,9 @@ export type XVibeProjectMemory = {
     _server_modules?: unknown[];
   };
   _confirmed_initial_plan?: Record<string, any>;
+  _confirmed_application_plan_v2?: Record<string, any>;
+  _initial_planning_lifecycle?: Record<string, any>;
+  _planner_v2_generation_handoff?: Record<string, any>;
   _semantic_generation_plan?: Record<string, any>;
   _current_focus: string;
   _completed: unknown[];

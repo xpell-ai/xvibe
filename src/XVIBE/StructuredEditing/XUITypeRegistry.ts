@@ -284,11 +284,25 @@ export function validateXuiObjectTreeTypes(input: {
   return issues;
 }
 
-export function repairKnownUnsupportedXuiCompositions(value: unknown): number {
+export function repairKnownUnsupportedXuiCompositions(
+  value: unknown,
+  registry?: XVibeXuiTypeRegistry,
+): number {
   if (!_xu.is_plain_object(value)) return 0;
   let repaired = 0;
   const raw_type =
     normalize_type(value._type);
+  const raw_type_supported =
+    Boolean(raw_type && registry?._types.has(raw_type));
+
+  if (raw_type_supported) {
+    const children =
+      Array.isArray(value._children) ? value._children : [];
+    for (const child of children) {
+      repaired += repairKnownUnsupportedXuiCompositions(child, registry);
+    }
+    return repaired;
+  }
 
   const set_type = (next_type: string): void => {
     if (value._type !== next_type) {
@@ -387,7 +401,7 @@ export function repairKnownUnsupportedXuiCompositions(value: unknown): number {
   const children =
     Array.isArray(value._children) ? value._children : [];
   for (const child of children) {
-    repaired += repairKnownUnsupportedXuiCompositions(child);
+    repaired += repairKnownUnsupportedXuiCompositions(child, registry);
   }
   return repaired;
 }

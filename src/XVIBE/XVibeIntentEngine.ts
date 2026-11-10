@@ -25,16 +25,20 @@ import type { XVibeIntentProcessor } from "./Processors/XVibeIntentProcessor.js"
 import { RuntimeContextManager } from "./Runtime/RuntimeContextManager.js";
 import { resolve_xvibe_guide_execution_state } from "./Guide/GuideActivation.js";
 import { ProjectMemoryFocusProcessor } from "./Processors/ProjectMemoryFocusProcessor.js";
+import { PlannerStrategyRouter } from "./Processors/PlannerStrategyRouter.js";
+import type { XVibePlannerV2SemanticGenerateJson } from "./PlannerV2SemanticInterpreter.js";
 import { PlanningSessionProcessor } from "./Processors/PlanningSessionProcessor.js";
 import { PlanningProcessor } from "./Processors/PlanningProcessor.js";
 import { CapabilityGuidanceProcessor } from "./Processors/CapabilityGuidanceProcessor.js";
 import { MutationPlanningProcessor } from "./Processors/MutationPlanningProcessor.js";
 import { StarterAdaptationProcessor } from "./Processors/StarterAdaptationProcessor.js";
 import { PrimaryExperienceCompositionProcessor } from "./Processors/PrimaryExperienceCompositionProcessor.js";
+import { RuntimeDebugRepairProcessor } from "./Processors/RuntimeDebugRepairProcessor.js";
 
 export type XVibeIntentEngineOptions = {
   _intent_memory_store?: IntentMemoryStore;
   _semantic_generate_json?: XVibeSemanticIntentGenerateJson;
+  _planner_v2_generate_json?: XVibePlannerV2SemanticGenerateJson;
 };
 
 function intent_result_summary(input: {
@@ -123,6 +127,9 @@ export class XVibeIntentEngine {
       new MutationPlanningProcessor(),
       new DeterministicIntentProcessor(),
       new ProjectMemoryFocusProcessor(),
+      new PlannerStrategyRouter({
+        _semantic_generate_json: options._planner_v2_generate_json,
+      }),
       new PlanningSessionProcessor(),
       new PlanningProcessor(),
       new LearnedIntentProcessor({
@@ -138,6 +145,7 @@ export class XVibeIntentEngine {
       new DeprecateFieldProcessor(),
       new DeleteFieldProcessor(),
       new RestoreDeprecatedFieldProcessor(),
+      new RuntimeDebugRepairProcessor(),
       new SemanticIntentProcessor({
         _generate_json: options._semantic_generate_json,
       }),

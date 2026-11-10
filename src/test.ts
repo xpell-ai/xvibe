@@ -1,8 +1,10 @@
 import assert from "assert";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { register } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { _x } from "@xpell/core";
+import { _xem } from "@xpell/node-core";
 import {
   XVIBE_INITIAL_PLANNING_CONTRACT_VERSION,
   get_xvibe_initial_planning_question_answer_status,
@@ -10,16 +12,29 @@ import {
   apply_xvibe_initial_planning_answer,
   evaluate_xvibe_initial_planning_confirmation_readiness,
   normalize_xvibe_confirmed_initial_plan_for_generation,
+  normalize_xvibe_confirmed_v2_plan_for_generation,
   normalize_xvibe_project_memory_semantic_generation_plan,
+  read_xvibe_planner_v2_generation_handoff_from_project_memory,
   semantic_generation_plan_prompt_lines,
+  create_xvibe_planner_v2_confirmed_application_plan_snapshot,
+  validate_xvibe_planner_v2_confirmation_project_plan,
   select_xvibe_adaptive_initial_planning_questions,
   extract_xvibe_initial_semantic_traits,
   normalize_xvibe_initial_semantic_traits,
   validate_xvibe_initial_semantic_traits,
   validate_xvibe_initial_planning_output,
+  create_xvibe_planner_v2_empty_canonical_application_plan,
+  create_xvibe_planner_v2_starter_capability_contract,
+  normalize_xvibe_planner_version,
+  resolve_xvibe_planner_version,
+  validate_xvibe_planner_v2_semantic_interpretation,
+  validate_xvibe_planner_v2_canonical_application_plan,
+  validate_xvibe_planner_v2_starter_capability_contract,
+  runtime_repair_refresh_step,
   XVIBE_SEMANTIC_GENERATION_PLAN_VERSION,
   type XVibeInitialSemanticPattern,
   type XVibeInitialSemanticTraits,
+  type XVibePlannerV2CanonicalApplicationPlan,
   type XVibeInitialPlanningAnswer,
   type XVibeInitialPlanningArchetype,
   type XVibeInitialPlanningFact,
@@ -28,12 +43,17 @@ import {
   type XVibeInitialPlanningScope,
   type XVibeInitialPlanningSelectedAppType,
   type XVibeInitialPlanningValue,
+  type XVibePlannerV2SemanticGenerateJson,
+  type XVibePlannerV2SemanticGenerateJsonInput,
+  type XVibePlannerV2SemanticInterpretation,
+  type XVibeRuntimeRepairArtifact,
 } from "./XVIBE/index.js";
 import { GuideRecommendationEngine } from "./XVIBE/Guide/GuideRecommendationEngine.js";
 import {
   match_guide_runtime_artifact,
   resolve_guide_action,
 } from "./XVIBE/Guide/GuideActionResolver.js";
+import { resolve_xvibe_guide_execution_state } from "./XVIBE/Guide/GuideActivation.js";
 import { resolve_semantic_flow_artifact_request } from "./XVIBE/Artifact/SemanticFlowActionResolver.js";
 import { ConversationManager } from "./XVIBE/Conversation/ConversationManager.js";
 import {
@@ -47,6 +67,8 @@ import {
 } from "./XVIBE/IntentMemory/IntentMemoryStore.js";
 import { XVibeIntentEngine } from "./XVIBE/XVibeIntentEngine.js";
 import { XVibeModule } from "./XVIBE/XVibeModule.js";
+import { PlannerV2GenerationAdapter } from "./XVIBE/PlannerV2GenerationAdapter.js";
+import { PlannerStrategyRouter } from "./XVIBE/Processors/PlannerStrategyRouter.js";
 import { MutationPlanningProcessor } from "./XVIBE/Processors/MutationPlanningProcessor.js";
 import { PrimaryExperienceCompositionProcessor } from "./XVIBE/Processors/PrimaryExperienceCompositionProcessor.js";
 import { LearnedIntentProcessor } from "./XVIBE/Processors/LearnedIntentProcessor.js";
@@ -117,6 +139,305 @@ function find_json_object(value: unknown, predicate: (item: any) => boolean): an
     if (found) return found;
   }
   return null;
+}
+
+function collect_xui_type_values(value: unknown, found: string[] = []): string[] {
+  if (!value || typeof value !== "object") return found;
+  if (typeof (value as any)._type === "string") found.push((value as any)._type);
+  if (Array.isArray(value)) {
+    for (const item of value) collect_xui_type_values(item, found);
+    return found;
+  }
+  for (const item of Object.values(value as Record<string, unknown>)) {
+    collect_xui_type_values(item, found);
+  }
+  return found;
+}
+
+function first_duplicate_xui_object_id(
+  value: unknown,
+  view_id = "",
+  path_name = "$",
+  object_ids = new Map<string, string>(),
+): { _view_id: string; _id: string; _first_path: string; _duplicate_path: string } | null {
+  if (!value || typeof value !== "object") return null;
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index += 1) {
+      const duplicate = first_duplicate_xui_object_id(
+        value[index],
+        view_id,
+        `${path_name}[${index}]`,
+        object_ids,
+      );
+      if (duplicate) return duplicate;
+    }
+    return null;
+  }
+
+  const record = value as Record<string, unknown>;
+  const is_xui_object = typeof record._type === "string" && record._type.trim().length > 0;
+  if (is_xui_object && typeof record._id === "string" && record._id.trim()) {
+    const object_id = record._id.trim();
+    const object_path = `${path_name}._id`;
+    const first_path = object_ids.get(object_id);
+    if (first_path) {
+      return {
+        _view_id: view_id,
+        _id: object_id,
+        _first_path: first_path,
+        _duplicate_path: object_path,
+      };
+    }
+    object_ids.set(object_id, object_path);
+  }
+
+  for (const [key, child] of Object.entries(record)) {
+    if (child && typeof child === "object") {
+      const duplicate = first_duplicate_xui_object_id(
+        child,
+        view_id,
+        `${path_name}.${key}`,
+        object_ids,
+      );
+      if (duplicate) return duplicate;
+    }
+  }
+  return null;
+}
+
+function assert_unique_xui_object_ids(view: any): void {
+  const duplicate = first_duplicate_xui_object_id(view, String(view?._id ?? ""));
+  assert.equal(
+    duplicate,
+    null,
+    duplicate
+      ? `View ${duplicate._view_id} contains duplicate _id ${duplicate._id}: ${duplicate._first_path} and ${duplicate._duplicate_path}`
+      : "",
+  );
+}
+
+function xui_table_action_column(table: any): any {
+  return Array.isArray(table?._columns)
+    ? table._columns.find((column: any) => column?._type === "actions")
+    : null;
+}
+
+function collect_xui_visible_text_values(value: unknown, found: string[] = []): string[] {
+  if (!value || typeof value !== "object") return found;
+  for (const key of ["_title", "_subtitle", "_meta", "_text", "_label", "_empty_text"]) {
+    const text = (value as any)[key];
+    if (typeof text === "string" && text.trim()) found.push(text.trim());
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collect_xui_visible_text_values(item, found);
+    return found;
+  }
+  for (const item of Object.values(value as Record<string, unknown>)) {
+    collect_xui_visible_text_values(item, found);
+  }
+  return found;
+}
+
+function assert_tracker_view_runtime_type_contract(view: any): void {
+  const allowed_types = new Set([
+    "view",
+    "xpage",
+    "xpage-header",
+    "xsection",
+    "label",
+    "toolbar",
+    "button",
+    "grid",
+    "card",
+    "kpi-card",
+    "xstats",
+    "xlist",
+    "field",
+    "input",
+    "select",
+    "table",
+    "actions",
+  ]);
+  for (const type of collect_xui_type_values(view)) {
+    assert.equal(
+      allowed_types.has(type),
+      true,
+      `Planner V2 tracker view emitted unsupported runtime _type '${type}'`,
+    );
+  }
+}
+
+let css_loader_registered_for_xui_runtime_test = false;
+
+async function register_css_loader_for_xui_runtime_test(): Promise<void> {
+  if (css_loader_registered_for_xui_runtime_test) return;
+  const loader_source = `
+    export async function resolve(specifier, context, nextResolve) {
+      if (specifier.endsWith(".css")) {
+        return { url: new URL(specifier, context.parentURL).href, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    }
+    export async function load(url, context, nextLoad) {
+      if (url.endsWith(".css")) {
+        return { format: "module", source: "export default {};", shortCircuit: true };
+      }
+      return nextLoad(url, context);
+    }
+  `;
+  register(`data:text/javascript,${encodeURIComponent(loader_source)}`, import.meta.url);
+  css_loader_registered_for_xui_runtime_test = true;
+}
+
+function install_minimal_dom_for_xui_runtime_test(): void {
+  if ((globalThis as any).document && (globalThis as any).window) return;
+
+  class TestElement {
+    tagName: string;
+    children: any[] = [];
+    style: Record<string, unknown> = {};
+    attributes: Record<string, string> = {};
+    className = "";
+    textContent = "";
+    innerHTML = "";
+    value = "";
+    type = "";
+    multiple = false;
+    parentNode?: TestElement;
+    classList = {
+      add: (...classes: string[]) => {
+        this.className = Array.from(new Set([
+          ...this.className.split(/\s+/u).filter(Boolean),
+          ...classes,
+        ])).join(" ");
+      },
+      remove: (...classes: string[]) => {
+        const remove = new Set(classes);
+        this.className = this.className
+          .split(/\s+/u)
+          .filter((item) => item && !remove.has(item))
+          .join(" ");
+      },
+      contains: (class_name: string) =>
+        this.className.split(/\s+/u).includes(class_name),
+      toggle: (class_name: string, force?: boolean) => {
+        const contains = this.classList.contains(class_name);
+        const should_add = force ?? !contains;
+        if (should_add) this.classList.add(class_name);
+        else this.classList.remove(class_name);
+        return should_add;
+      },
+    };
+
+    constructor(tag: string) {
+      this.tagName = tag.toUpperCase();
+    }
+
+    appendChild(child: any) {
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    }
+
+    removeChild(child: any) {
+      this.children = this.children.filter((item) => item !== child);
+      child.parentNode = undefined;
+      return child;
+    }
+
+    replaceChildren(...children: any[]) {
+      this.children = [];
+      children.forEach((child) => this.appendChild(child));
+    }
+
+    setAttribute(key: string, value: unknown) {
+      this.attributes[key] = String(value);
+      if (key === "type") this.type = String(value);
+      if (key === "class") this.className = String(value);
+    }
+
+    getAttribute(key: string) {
+      return this.attributes[key] ?? null;
+    }
+
+    hasAttribute(key: string) {
+      return Object.prototype.hasOwnProperty.call(this.attributes, key);
+    }
+
+    addEventListener() {}
+    removeEventListener() {}
+    dispatchEvent() { return true; }
+    querySelector() { return null; }
+    querySelectorAll() { return []; }
+    focus() {}
+    blur() {}
+
+    get options() {
+      return this.children;
+    }
+
+    get selectedOptions() {
+      return this.children.filter((child) => child.selected === true);
+    }
+
+    get childNodes() {
+      return this.children;
+    }
+  }
+
+  const document = {
+    body: new TestElement("body"),
+    head: new TestElement("head"),
+    documentElement: new TestElement("html"),
+    createElement: (tag: string) => new TestElement(tag),
+    createElementNS: (_namespace: string, tag: string) => new TestElement(tag),
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+  };
+  (globalThis as any).document = document;
+  (globalThis as any).window = {
+    document,
+    localStorage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    sessionStorage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+    dispatchEvent: () => true,
+    location: { href: "" },
+    matchMedia: () => ({ matches: false, addEventListener: () => undefined, removeEventListener: () => undefined }),
+  };
+  (globalThis as any).HTMLElement = TestElement;
+  (globalThis as any).CustomEvent = class {
+    type: string;
+    detail: unknown;
+    constructor(type: string, init?: { detail?: unknown }) {
+      this.type = type;
+      this.detail = init?.detail;
+    }
+  };
+}
+
+async function assert_tracker_views_xui_runtime_creatable(views: Record<string, any>): Promise<void> {
+  await register_css_loader_for_xui_runtime_test();
+  install_minimal_dom_for_xui_runtime_test();
+  const ui_module: any =
+    await import(new URL("../../xpell-ui/dist/xpell-ui.es.js", import.meta.url).href);
+  const dashboard_module: any =
+    await import(new URL("../../../xdashboard/dist/index.js", import.meta.url).href);
+  ui_module.XUI.importObjectPack(ui_module.XUIObjectPack);
+  ui_module.XUI.importObjectPack(dashboard_module.XDashboardPack);
+
+  for (const view_id of ["tracker_main", "tracker_history"]) {
+    const created = ui_module.XUI.create(clone_test_json(views[view_id]));
+    assert.ok(created, `${view_id} should be created by XUI`);
+    assert.equal(created._id, view_id);
+    assert.ok(
+      Array.isArray(created._children) && created._children.length > 0,
+      `${view_id} should instantiate nested children`,
+    );
+  }
 }
 
 function collect_json_xui_types(value: unknown, found = new Set<string>()): Set<string> {
@@ -1954,13 +2275,36 @@ async function assert_conversation_intent_routing_arbitration(): Promise<void> {
       ],
     };
     assert.equal(repairKnownUnsupportedXuiCompositions(repair_fixture), 1);
-  assert.equal(find_json_object_by_id(repair_fixture, "valid-sibling")?._type, "label");
-  assert.equal(find_json_object_by_id(repair_fixture, "main-title")?._type, "label");
-  assert.equal(find_json_object_by_id(repair_fixture, "fixture-status-summary")?._type, "section");
+    assert.equal(find_json_object_by_id(repair_fixture, "valid-sibling")?._type, "label");
+    assert.equal(find_json_object_by_id(repair_fixture, "main-title")?._type, "label");
+    assert.equal(find_json_object_by_id(repair_fixture, "fixture-status-summary")?._type, "section");
     assert.equal(JSON.stringify(repair_fixture).includes("\"_type\":\"status-summary\""), false);
 
-    const runtime_registry =
+    const runtime_type_registry =
       collectXuiTypeRegistry({
+        _extra_types: [
+          "badge",
+          "card",
+          "xsection",
+          "xgallery",
+        ],
+      });
+    const preserved_runtime_type_fixture = {
+      _id: "dashboard-badge",
+      _type: "badge",
+      _text: "Active",
+    };
+    assert.equal(
+      repairKnownUnsupportedXuiCompositions(
+        preserved_runtime_type_fixture,
+        runtime_type_registry,
+      ),
+      0,
+    );
+    assert.equal(preserved_runtime_type_fixture._type, "badge");
+
+    const runtime_registry =
+	      collectXuiTypeRegistry({
         _runtime_context: {
           _allowed_xui_objects: ["runtime-custom-card"],
         },
@@ -3040,6 +3384,371 @@ async function assert_crud_execution_persists_requested_schema_fields(): Promise
     (_x as any).execute = original_execute;
     (_x as any).getModule = original_get_module;
     await rm(work_folder, { recursive: true, force: true });
+  }
+}
+
+async function assert_data_feature_operation_contract(): Promise<void> {
+  const original_execute = (_x as any).execute;
+  const original_get_module = (_x as any).getModule;
+  const work_folder = await mkdtemp(path.join(tmpdir(), "xvibe-data-feature-"));
+  const apps_root = path.join(work_folder, "xvm", "apps");
+  const app_id = "data-feature-test";
+  const env = "test";
+  const fields = [
+    { _field_id: "name", _type: "String", _required: true },
+    { _field_id: "email", _type: "String", _required: true },
+    { _field_id: "status", _type: "String", _required: false },
+  ];
+  const system_schema = {
+    _id: { _type: "ObjectId" },
+    _created_at: { _type: "Date" },
+    _updated_at: { _type: "Date" },
+  };
+
+  function create_state(options?: {
+    _entity?: Record<string, any>;
+    _flows?: Record<string, any>;
+    _views?: Record<string, any>;
+    _fail_view_once?: string;
+  }) {
+    return {
+      _entities: options?._entity
+        ? { [options._entity._id]: options._entity }
+        : {} as Record<string, any>,
+      _flows: options?._flows ?? {} as Record<string, any>,
+      _views: options?._views ?? {} as Record<string, any>,
+      _commands: [] as any[],
+      _set_entity_calls: [] as any[],
+      _set_flow_calls: [] as any[],
+      _push_update_calls: [] as any[],
+      _fail_view_once: options?._fail_view_once,
+      _failed_view_ids: new Set<string>(),
+    };
+  }
+
+  function install_state(state: ReturnType<typeof create_state>) {
+    (_x as any).getModule = (name: string) => {
+      if (name === "server-xvm") {
+        return {
+          _work_folder: work_folder,
+          _apps_root: apps_root,
+        };
+      }
+      return typeof original_get_module === "function"
+        ? original_get_module.call(_x, name)
+        : undefined;
+    };
+    (_x as any).execute = async (cmd: any) => {
+      state._commands.push(cmd);
+      if (cmd?._module !== "server-xvm") {
+        throw new Error(`Unexpected command ${cmd?._module}.${cmd?._op}`);
+      }
+      if (cmd._op === "list_entities") {
+        return {
+          _ok: true,
+          _result: {
+            _entities: Object.keys(state._entities).map((_id) => ({ _id })),
+          },
+        };
+      }
+      if (cmd._op === "get_entity") {
+        const entity_id = cmd._params?._entity_id;
+        return state._entities[entity_id]
+          ? { _ok: true, _result: { _entity: state._entities[entity_id] } }
+          : { _ok: false, _error: "not_found" };
+      }
+      if (cmd._op === "set_entity") {
+        state._set_entity_calls.push(cmd);
+        const entity = cmd._params?._entity;
+        if (typeof entity?._id === "string") state._entities[entity._id] = entity;
+        return { _ok: true, _result: { _entity: entity } };
+      }
+      if (cmd._op === "delete_entity") {
+        const entity_id = cmd._params?._entity_id;
+        if (typeof entity_id === "string") delete state._entities[entity_id];
+        return { _ok: true, _result: { _entity_id: entity_id } };
+      }
+      if (cmd._op === "list_flows") {
+        return {
+          _ok: true,
+          _result: {
+            _flows: Object.keys(state._flows).map((_id) => ({ _id })),
+          },
+        };
+      }
+      if (cmd._op === "get_flow") {
+        const flow_id = cmd._params?._flow_id;
+        return state._flows[flow_id]
+          ? { _ok: true, _result: { _flow: state._flows[flow_id] } }
+          : { _ok: false, _error: "not_found" };
+      }
+      if (cmd._op === "set_flow") {
+        state._set_flow_calls.push(cmd);
+        const flow = cmd._params?._flow;
+        if (typeof flow?._id === "string") state._flows[flow._id] = flow;
+        return { _ok: true, _result: { _flow: flow } };
+      }
+      if (cmd._op === "list_views") {
+        return {
+          _ok: true,
+          _result: {
+            _views: Object.keys(state._views).map((_id) => ({ _id })),
+          },
+        };
+      }
+      if (cmd._op === "get_view") {
+        const view_id = cmd._params?._view_id;
+        return state._views[view_id]
+          ? { _ok: true, _result: { _view: state._views[view_id] } }
+          : { _ok: false, _error: "not_found" };
+      }
+      if (cmd._op === "push_update") {
+        state._push_update_calls.push(cmd);
+        const view = cmd._params?._view;
+        if (
+          typeof view?._id === "string" &&
+          state._fail_view_once === view._id &&
+          !state._failed_view_ids.has(view._id)
+        ) {
+          state._failed_view_ids.add(view._id);
+          return {
+            _ok: false,
+            _error: {
+              _code: "E_TEST_DATA_FEATURE_VIEW_FAILED",
+              _stage: "server-xvm.push_update",
+              _message: `Failed to persist ${view._id}`,
+            },
+          };
+        }
+        if (typeof view?._id === "string") state._views[view._id] = view;
+        return { _ok: true, _result: { _view: view } };
+      }
+      throw new Error(`Unexpected server-xvm op ${cmd._op}`);
+    };
+  }
+
+  async function run_data_feature(
+    state: ReturnType<typeof create_state>,
+    params: Record<string, any> = {},
+  ) {
+    install_state(state);
+    return (new XVibeModule() as any)._data_feature({
+      _params: {
+        _app_id: app_id,
+        _env: env,
+        _feature_name: "Customer",
+        _entity_id: "customer",
+        _fields: fields,
+        ...params,
+      },
+    });
+  }
+
+  try {
+    assert.ok((XVibeModule as any)._ops["data-feature"]);
+
+    let state = create_state();
+    let result = await run_data_feature(state);
+    assert.equal(result._ok, true, JSON.stringify(result));
+    assert.equal(result._apply, false);
+    assert.equal(result._can_apply, true, JSON.stringify(result));
+    assert.equal(result._entity_id, "customer");
+    assert.deepEqual(
+      result._artifacts.map((artifact: any) => artifact._artifact_id),
+      [
+        "customer",
+        "create-customer",
+        "update-customer",
+        "delete-customer",
+        "create-customer",
+        "customer-list",
+      ],
+    );
+    assert.equal(result._artifacts.every((artifact: any) => artifact._status === "created"), true);
+    assert.equal(result._graph._summary._total >= 6, true);
+    assert.equal(state._set_entity_calls.length, 0);
+    assert.equal(state._set_flow_calls.length, 0);
+    assert.equal(state._push_update_calls.length, 0);
+
+    result = await run_data_feature(state, { _apply: true });
+    assert.equal(result._ok, true, JSON.stringify(result));
+    assert.equal(result._apply, true);
+    assert.equal(result._execution_status, "completed", JSON.stringify(result));
+    assert.deepEqual(state._entities.customer._schema.name, {
+      _type: "String",
+      _required: true,
+    });
+    assert.deepEqual(state._entities.customer._schema.email, {
+      _type: "String",
+      _required: true,
+    });
+    assert.deepEqual(state._entities.customer._schema.status, {
+      _type: "String",
+      _required: false,
+    });
+    assert.ok(state._flows["create-customer"]);
+    assert.ok(state._flows["update-customer"]);
+    assert.ok(state._flows["delete-customer"]);
+    assert.ok(state._views["create-customer"]);
+    assert.ok(state._views["customer-list"]);
+
+    const write_counts = {
+      _entities: state._set_entity_calls.length,
+      _flows: state._set_flow_calls.length,
+      _views: state._push_update_calls.length,
+    };
+    result = await run_data_feature(state);
+    assert.equal(result._ok, true, JSON.stringify(result));
+    assert.equal(result._can_apply, true, JSON.stringify(result));
+    assert.equal(result._artifacts.every((artifact: any) => artifact._status === "reused"), true);
+    assert.equal(state._set_entity_calls.length, write_counts._entities);
+    assert.equal(state._set_flow_calls.length, write_counts._flows);
+    assert.equal(state._push_update_calls.length, write_counts._views);
+
+    result = await run_data_feature(state, { _apply: true });
+    assert.equal(result._ok, true, JSON.stringify(result));
+    assert.equal(result._execution_status, "completed", JSON.stringify(result));
+    assert.equal(result._skipped_existing_nodes.some((node: any) => node._id === "entity:customer"), true);
+    assert.equal(state._set_entity_calls.length, write_counts._entities);
+    assert.equal(state._set_flow_calls.length, write_counts._flows);
+    assert.equal(state._push_update_calls.length, write_counts._views);
+
+    state = create_state({
+      _entity: {
+        _id: "customer",
+        _schema: {
+          ...system_schema,
+          name: { _type: "Number", _required: true },
+        },
+      },
+    });
+    result = await run_data_feature(state, { _apply: true });
+    assert.equal(result._ok, false, JSON.stringify(result));
+    assert.equal(result._reason, "artifact_conflict");
+    assert.equal(result._error._details._conflicts[0]._artifact_type, "entity");
+    assert.equal(state._set_entity_calls.length, 0);
+    assert.equal(state._set_flow_calls.length, 0);
+    assert.equal(state._push_update_calls.length, 0);
+
+    state = create_state({
+      _flows: {
+        "create-customer": {
+          _id: "create-customer",
+          _steps: [
+            {
+              _id: "unexpected",
+              _command: {
+                _module: "entity-manager",
+                _op: "add",
+                _params: { _entity: "customer", _data: { other: "$event.other" } },
+              },
+            },
+          ],
+        },
+      },
+    });
+    result = await run_data_feature(state, { _apply: true });
+    assert.equal(result._ok, false, JSON.stringify(result));
+    assert.equal(result._reason, "artifact_conflict");
+    assert.equal(result._error._details._conflicts[0]._artifact_type, "flow");
+    assert.equal(state._set_entity_calls.length, 0);
+    assert.equal(state._set_flow_calls.length, 0);
+    assert.equal(state._push_update_calls.length, 0);
+
+    state = create_state({
+      _views: {
+        "create-customer": { _id: "create-customer", _type: "view", _children: [] },
+      },
+    });
+    result = await run_data_feature(state, { _apply: true });
+    assert.equal(result._ok, false, JSON.stringify(result));
+    assert.equal(result._reason, "artifact_conflict");
+    assert.equal(result._error._details._conflicts[0]._artifact_type, "view");
+    assert.equal(result._error._details._conflicts[0]._artifact_id, "create-customer");
+    assert.equal(state._set_entity_calls.length, 0);
+    assert.equal(state._set_flow_calls.length, 0);
+    assert.equal(state._push_update_calls.length, 0);
+
+    state = create_state({
+      _views: {
+        "customer-list": { _id: "customer-list", _type: "view", _children: [] },
+      },
+    });
+    result = await run_data_feature(state, { _apply: true });
+    assert.equal(result._ok, false, JSON.stringify(result));
+    assert.equal(result._reason, "artifact_conflict");
+    assert.equal(result._error._details._conflicts[0]._artifact_type, "view");
+    assert.equal(result._error._details._conflicts[0]._artifact_id, "customer-list");
+    assert.equal(state._set_entity_calls.length, 0);
+    assert.equal(state._set_flow_calls.length, 0);
+    assert.equal(state._push_update_calls.length, 0);
+
+    state = create_state();
+    result = await run_data_feature(state, {
+      _fields: [
+        { _field_id: "name", _type: "String" },
+        { _field_id: "score", _type: "Object" },
+      ],
+    });
+    assert.equal(result._ok, false);
+    assert.equal(result._reason, "unsupported_field_type");
+
+    result = await run_data_feature(state, {
+      _fields: [
+        { _field_id: "name", _type: "String" },
+        { _field_id: "name", _type: "String" },
+      ],
+    });
+    assert.equal(result._ok, false);
+    assert.equal(result._reason, "duplicate_field_id");
+
+    result = await run_data_feature(state, { _entity_id: "Customer" });
+    assert.equal(result._ok, false);
+    assert.equal(result._reason, "invalid_entity_id");
+
+    result = await run_data_feature(state, {
+      _fields: [{ _field_id: "bad-name", _type: "String" }],
+    });
+    assert.equal(result._ok, false);
+    assert.equal(result._reason, "invalid_field");
+
+    state = create_state({ _fail_view_once: "customer-list" });
+    result = await run_data_feature(state, { _apply: true });
+    assert.equal(result._ok, true, JSON.stringify(result));
+    assert.equal(result._execution_status, "partial_failed", JSON.stringify(result));
+    assert.equal(result._reason, "partial_failed");
+    assert.equal(result._failed_node?._id, "table:customer-list");
+    assert.ok(state._entities.customer);
+    assert.ok(state._flows["create-customer"]);
+    assert.ok(state._flows["update-customer"]);
+    assert.ok(state._flows["delete-customer"]);
+    assert.ok(state._views["create-customer"]);
+    assert.equal(Boolean(state._views["customer-list"]), false);
+
+    const partial_counts = {
+      _entities: state._set_entity_calls.length,
+      _flows: state._set_flow_calls.length,
+      _views: state._push_update_calls.length,
+    };
+    result = await run_data_feature(state, { _apply: true });
+    assert.equal(result._ok, true, JSON.stringify(result));
+    assert.equal(result._execution_status, "completed", JSON.stringify(result));
+    assert.equal(state._set_entity_calls.length, partial_counts._entities);
+    assert.equal(state._set_flow_calls.length, partial_counts._flows);
+    assert.equal(
+      state._push_update_calls.filter((cmd: any) => cmd._params?._view?._id === "create-customer").length,
+      state._push_update_calls
+        .slice(0, partial_counts._views)
+        .filter((cmd: any) => cmd._params?._view?._id === "create-customer").length,
+    );
+    assert.ok(state._views["customer-list"]);
+    assert.equal(
+      state._commands.some((cmd: any) => cmd?._module === "xai"),
+      false,
+    );
+  } finally {
+    (_x as any).execute = original_execute;
+    (_x as any).getModule = original_get_module;
   }
 }
 
@@ -4572,6 +5281,34 @@ async function assert_guide_activation_lifecycle_boundary(): Promise<void> {
   );
   assert.equal((confirmed_guide._recommendation?._reason ?? "").includes("CRUD"), false);
 
+  const confirmed_v2_tracker =
+    await confirmed_v2_tracker_memory_for_test({
+      _message: "I want to track how many grams of protein I eat every day.",
+    });
+  const confirmed_v2_guide_state =
+    resolve_xvibe_guide_execution_state(confirmed_v2_tracker._memory);
+  assert.equal(confirmed_v2_guide_state._available, true);
+  assert.equal(confirmed_v2_guide_state._reason, "ready");
+  const confirmed_v2_missing_handoff =
+    clone_test_json(confirmed_v2_tracker._memory);
+  delete confirmed_v2_missing_handoff._planner_v2_generation_handoff;
+  const confirmed_v2_missing_handoff_state =
+    resolve_xvibe_guide_execution_state(confirmed_v2_missing_handoff);
+  assert.equal(confirmed_v2_missing_handoff_state._available, true);
+  assert.equal(confirmed_v2_missing_handoff_state._reason, "ready");
+  delete confirmed_v2_missing_handoff._confirmed_application_plan_v2;
+  const confirmed_v2_missing_plan_state =
+    resolve_xvibe_guide_execution_state(confirmed_v2_missing_handoff);
+  assert.equal(confirmed_v2_missing_plan_state._available, false);
+  assert.equal(
+    confirmed_v2_missing_plan_state._reason,
+    "semantic_generation_plan_unavailable",
+  );
+  assert.equal(
+    confirmed_v2_missing_plan_state._blockers?.includes("planner_v2_confirmed_plan_missing"),
+    true,
+  );
+
   const original_execute = (_x as any).execute;
   const original_get_module = (_x as any).getModule;
   try {
@@ -5164,6 +5901,7 @@ async function assert_materialize_confirmed_plan_acceptance(): Promise<void> {
   const module = new XVibeModule();
   const original_execute = (_x as any).execute;
   const original_get_module = (_x as any).getModule;
+  const original_planner_plan_app = (module as any).planner.plan_app;
   const original_update_conversation_action = (ConversationManager as any).updateConversationAction;
   const original_update_conversation_artifact = (ConversationManager as any).updateConversationArtifact;
   const work_folder = await mkdtemp(path.join(tmpdir(), "xvibe-materialize-"));
@@ -5177,8 +5915,10 @@ async function assert_materialize_confirmed_plan_acceptance(): Promise<void> {
     views: Record<string, any>;
     entities: Record<string, any>;
     flows: Record<string, any>;
+    entry_view_id: string;
     patches: any[];
     pushed_views: string[];
+    generated_view_operations: string[];
     set_entities: string[];
     set_flows: string[];
     get_entity_calls: string[];
@@ -5186,6 +5926,8 @@ async function assert_materialize_confirmed_plan_acceptance(): Promise<void> {
     get_entity_failures?: Record<string, any>;
     fail_compose_once?: boolean;
     failed_compose?: boolean;
+    fail_generated_view_once?: string;
+    failed_generated_view?: boolean;
   };
   const states = new Map<string, MaterializeState>();
   const state_key = (app_id: string, env: string) => `${env}\u0000${app_id}`;
@@ -5199,6 +5941,7 @@ async function assert_materialize_confirmed_plan_acceptance(): Promise<void> {
     extra_runtime_entity_ids?: string[];
     get_entity_failures?: Record<string, any>;
     fail_compose_once?: boolean;
+    fail_generated_view_once?: string;
   }) => {
     const starter = starter_metadata_for_id(input.starter_id)!;
     states.set(state_key(input.app_id, input.env), {
@@ -5211,14 +5954,17 @@ async function assert_materialize_confirmed_plan_acceptance(): Promise<void> {
       },
       entities: { ...(input.existing?.entities ?? {}) },
       flows: { ...(input.existing?.flows ?? {}) },
+      entry_view_id: "main",
       patches: [],
       pushed_views: [],
+      generated_view_operations: [],
       set_entities: [],
       set_flows: [],
       get_entity_calls: [],
       extra_runtime_entity_ids: input.extra_runtime_entity_ids,
       get_entity_failures: input.get_entity_failures,
       fail_compose_once: input.fail_compose_once,
+      fail_generated_view_once: input.fail_generated_view_once,
     });
   };
   const get_state = (cmd: any): MaterializeState => {
@@ -5289,7 +6035,15 @@ async function assert_materialize_confirmed_plan_acceptance(): Promise<void> {
           _result: {
             _app: {
               _id: cmd._params?._app_id,
-              _meta: { _starter: state.starter },
+              _meta: {
+                _starter: state.starter,
+                _entry_view_id: state.entry_view_id,
+              },
+              _config: {
+                _start: {
+                  _view_id: state.entry_view_id,
+                },
+              },
               _entity_ids: entity_ids,
               _view_ids: Object.keys(state.views),
               _flow_ids: Object.keys(state.flows),
@@ -5358,7 +6112,7 @@ async function assert_materialize_confirmed_plan_acceptance(): Promise<void> {
         const view_id = cmd._params?._view_id;
         return state.views[view_id]
           ? { _ok: true, _result: { _view: state.views[view_id] } }
-          : { _ok: false, _error: "not_found" };
+          : { _ok: false, _result: { _code: "E_XVM_VIEW_NOT_FOUND" } };
       }
       if (cmd._op === "push_update") {
         const view = cmd._params?._view;
@@ -5380,6 +6134,67 @@ async function assert_materialize_confirmed_plan_acceptance(): Promise<void> {
         state.views[view._id] = view;
         state.pushed_views.push(view._id);
         return { _ok: true, _result: { _view: view } };
+      }
+      if (cmd._op === "apply_generated_operation") {
+        const operation = cmd._params?._operation;
+        const view = operation?._artifact?._view;
+        if (operation?._type !== "xvibe-generated-operation") {
+          return { _ok: false, _result: { _code: "E_TEST_INVALID_GENERATED_OPERATION" } };
+        }
+        if (typeof view?._id !== "string") {
+          return { _ok: false, _result: { _code: "E_TEST_MISSING_VIEW_ID" } };
+        }
+        const duplicate = first_duplicate_xui_object_id(view, view._id);
+        if (duplicate) {
+          return {
+            _ok: false,
+            _error: {
+              _code: "E_XVM_DUPLICATE_OBJECT_ID",
+              _message: "View contains duplicate object _id values",
+              _meta: duplicate,
+            },
+          };
+        }
+        if (
+          state.fail_generated_view_once === view._id &&
+          state.failed_generated_view !== true
+        ) {
+          state.failed_generated_view = true;
+          return {
+            _ok: false,
+            _error: {
+              _code: "E_TEST_GENERATED_VIEW_PERSIST_FAILED",
+              _message: `Injected generated view persistence failure: ${view._id}.`,
+            },
+          };
+        }
+        state.views[view._id] = view;
+        state.pushed_views.push(view._id);
+        state.generated_view_operations.push(operation._id);
+        if (operation._set_default_view === true || cmd._params?._set_default_view === true) {
+          state.entry_view_id = view._id;
+        }
+        return {
+          _ok: true,
+          _result: {
+            _operation_id: operation._id,
+            _view_id: view._id,
+            _changed: true,
+            _refresh: {
+              _default_view_id: state.entry_view_id,
+              _app: {
+                _meta: {
+                  _entry_view_id: state.entry_view_id,
+                },
+                _config: {
+                  _start: {
+                    _view_id: state.entry_view_id,
+                  },
+                },
+              },
+            },
+          },
+        };
       }
       throw new Error(`Unexpected server-xvm op ${cmd._op}`);
     };
@@ -5520,6 +6335,237 @@ async function assert_materialize_confirmed_plan_acceptance(): Promise<void> {
         assert.equal(state.views.main._id, "main");
       }
     }
+
+    const v2_protein =
+      await confirmed_v2_tracker_memory_for_test({
+        _message:
+          "I want to track how many grams of protein I eat each day. For each entry, I want to record what I ate, how many grams of protein it had, and when I ate it.",
+      });
+    const v2_memory_without_handoff =
+      JSON.parse(JSON.stringify(v2_protein._memory));
+    delete v2_memory_without_handoff._planner_v2_generation_handoff;
+    delete v2_memory_without_handoff._semantic_generation_plan;
+    add_state({
+      app_id: "materialize-v2-protein-no-handoff",
+      env: "test",
+      starter_id: "list",
+      memory: v2_memory_without_handoff,
+      view: starter_list_view(),
+    });
+    (module as any).planner.plan_app = () => {
+      throw new Error("V1 planner must not run for confirmed V2 materialization.");
+    };
+    const v2_materialized = await (module as any)._materialize_confirmed_plan({
+      _params: {
+        _app_id: "materialize-v2-protein-no-handoff",
+        _env: "test",
+      },
+    });
+    const v2_state =
+      states.get(state_key("materialize-v2-protein-no-handoff", "test"))!;
+    const v2_entity_id =
+      v2_protein._confirmed_plan._compiled_application._entities[0]._id;
+    assert.equal(
+      v2_materialized._ok,
+      true,
+      `confirmed Planner V2 materialization should complete: ${JSON.stringify(v2_materialized._next_action ?? v2_materialized._stages)}`,
+    );
+    assert.equal(v2_materialized._status, "completed");
+    assert.equal(v2_materialized._primary_view_id, "tracker_main");
+    assert.equal(v2_materialized._default_view_id, "tracker_main");
+    assert.equal(v2_materialized._verified._bindings, true);
+    assert.equal(v2_materialized._verified._operational, true);
+    assert.equal(v2_state.initial_memory._stage, "building");
+    assert.equal(v2_state.memory._stage, "completed");
+    assert.equal(v2_state.memory._confirmed_planner_version, "v2");
+    assert.equal(v2_state.memory._confirmed_application_plan_v2?._planner_version, "v2");
+    assert.equal(v2_state.set_entities.includes(v2_entity_id), true);
+    assert.equal(v2_entity_id, "food");
+    assert.ok(v2_state.entities[v2_entity_id]);
+    assert.ok(v2_state.entities[v2_entity_id]._schema.protein_grams);
+    assert.equal(v2_state.entities[v2_entity_id]._schema.total_daily_protein_grams, undefined);
+    assert.ok(v2_state.set_flows.includes(`add_${v2_entity_id}`));
+    assert.ok(v2_state.set_flows.includes(`edit_${v2_entity_id}`));
+    assert.ok(v2_state.set_flows.includes(`delete_${v2_entity_id}`));
+    assert.equal(v2_state.pushed_views.includes("tracker_main"), true);
+    assert.equal(v2_state.pushed_views.includes("tracker_history"), true);
+    assert.equal(v2_state.generated_view_operations.length, 2);
+    assert.equal(v2_state.entry_view_id, "tracker_main");
+    assert.equal(v2_state.views.tracker_main._title, "Protein Tracker");
+    assert.equal(
+      find_json_object_by_id(v2_state.views.tracker_main, "tracker_main-header")?._subtitle,
+      "Today",
+    );
+    const current_total =
+      find_json_object_by_id(v2_state.views.tracker_main, "tracker_main-current-total");
+    assert.equal(current_total?._type, "xstats");
+    assert.equal(current_total?._data_source, `${v2_entity_id}:records`);
+    assert.equal(current_total?._items?.[0]?._aggregate, "sum");
+    assert.equal(current_total?._items?.[0]?._field, "protein_grams");
+    assert.equal(current_total?._items?.[0]?._title, "Protein today");
+    assert.equal(current_total?._items?.[0]?._value_suffix, "g");
+    assert.equal(current_total?._items?.[0]?._filter?._field, "occurred_at");
+    assert.equal(current_total?._items?.[0]?._filter?._operator, "current_day");
+    assert.equal(
+      JSON.stringify(v2_state.views.tracker_main).includes("{sum_"),
+      false,
+      "Planner V2 tracker view should not emit fake aggregate template labels",
+    );
+    assert_tracker_view_runtime_type_contract(v2_state.views.tracker_main);
+    assert_tracker_view_runtime_type_contract(v2_state.views.tracker_history);
+    assert_unique_xui_object_ids(v2_state.views.tracker_main);
+    assert_unique_xui_object_ids(v2_state.views.tracker_history);
+    assert.equal(
+      find_json_object_by_id(v2_state.views.tracker_main, `tracker-field-${v2_entity_id}-protein_grams`)?._control?._type,
+      "input",
+    );
+    assert.equal(
+      find_json_object_by_id(v2_state.views.tracker_main, `tracker-field-${v2_entity_id}-total_daily_protein_grams`),
+      null,
+    );
+    assert.equal(
+      find_json_object_by_id(v2_state.views.tracker_main, `tracker-field-${v2_entity_id}-protein_grams`)?._control?._input_type,
+      "number",
+    );
+    assert.equal(
+      find_json_object_by_id(v2_state.views.tracker_main, `tracker-field-${v2_entity_id}-occurred_at`)?._control?._type,
+      "input",
+    );
+    assert.equal(
+      find_json_object_by_id(v2_state.views.tracker_main, `tracker-field-${v2_entity_id}-occurred_at`)?._control?._input_type,
+      "datetime-local",
+    );
+    assert.equal(
+      find_json_object_by_id(v2_state.views.tracker_main, "tracker_main-recent-list")?._data_source,
+      `${v2_entity_id}:records`,
+    );
+    assert.equal(
+      find_json_object_by_id(v2_state.views.tracker_history, "tracker_history-table")?._data_source,
+      `${v2_entity_id}:records`,
+    );
+    const history_table =
+      find_json_object_by_id(v2_state.views.tracker_history, "tracker_history-table");
+    const history_action_column = xui_table_action_column(history_table);
+    assert.equal(history_table?._rows, `${v2_entity_id}:records`);
+    assert.equal(history_table?._row_actions, undefined);
+    assert.equal(history_action_column?._key, "actions");
+    const history_edit_action = history_action_column?._actions?.find((action: any) =>
+      action?._on?.click?._params?._flow_id === `edit_${v2_entity_id}`
+    );
+    const history_delete_action = history_action_column?._actions?.find((action: any) =>
+      action?._on?.click?._params?._flow_id === `delete_${v2_entity_id}`
+    );
+    assert.equal(history_edit_action?._id, undefined);
+    assert.equal(history_delete_action?._id, undefined);
+    assert.equal(
+      find_json_object(v2_state.views.tracker_main, (item: any) => item?._key === "_actions"),
+      null,
+    );
+    const recent_list =
+      find_json_object_by_id(v2_state.views.tracker_main, "tracker_main-recent-list");
+    assert.equal(recent_list?._type, "xlist");
+    assert.equal(recent_list?._item?._title?._field, "description");
+    assert.equal(recent_list?._item?._trailing?._suffix, " g");
+    const delete_action =
+      recent_list?._item?._actions?.find((action: any) =>
+        action?._on?.click?._params?._flow_id === `delete_${v2_entity_id}`
+      );
+    assert.equal(delete_action?._id, undefined);
+    assert.equal(delete_action?._on?.click?._module, "flow-client");
+    assert.equal(delete_action?._on?.click?._op, "trigger");
+    assert.equal(delete_action?._on?.click?._params?._event_payload?._id, "$row._id");
+    assert.equal(delete_action?._on?.click?._params?._object_id, "$event.currentTarget.id");
+    assert.equal(delete_action?._flow, undefined);
+    const edit_action =
+      recent_list?._item?._actions?.find((action: any) =>
+        action?._on?.click?._params?._flow_id === `edit_${v2_entity_id}`
+      );
+    assert.equal(edit_action?._id, undefined);
+    assert.equal(edit_action?._on?.click?._params?._event_payload?._patch, "$row");
+    const add_flow = v2_state.flows[`add_${v2_entity_id}`];
+    const edit_flow = v2_state.flows[`edit_${v2_entity_id}`];
+    const delete_flow = v2_state.flows[`delete_${v2_entity_id}`];
+    for (const flow of [add_flow, edit_flow, delete_flow]) {
+      const refresh_step = flow?._steps?.find((step: any) =>
+        step?._id === `refresh-${v2_entity_id}-records`
+      );
+      assert.equal(refresh_step?._command?._module, "entity-manager");
+      assert.equal(refresh_step?._command?._op, "find");
+      assert.equal(refresh_step?._output?._to?._type, "xdata");
+      assert.equal(refresh_step?._output?._to?._key, `${v2_entity_id}:records`);
+      assert.equal(refresh_step?._output?._value, `$step.refresh-${v2_entity_id}-records._result._records`);
+    }
+    assert.equal(
+      JSON.stringify({
+        _entities: v2_state.entities,
+        _views: v2_state.views,
+        _flows: v2_state.flows,
+      }).toLocaleLowerCase().includes("calorie"),
+      false,
+    );
+    (module as any).planner.plan_app = original_planner_plan_app;
+
+    const v2_retry_memory =
+      JSON.parse(JSON.stringify(v2_memory_without_handoff));
+    add_state({
+      app_id: "materialize-v2-protein-retry-after-tracker-main",
+      env: "test",
+      starter_id: "list",
+      memory: v2_retry_memory,
+      view: starter_list_view(),
+      fail_generated_view_once: "tracker_history",
+    });
+    (module as any).planner.plan_app = () => {
+      throw new Error("V1 planner must not run for confirmed V2 materialization retry.");
+    };
+    const first_retry_attempt = await (module as any)._materialize_confirmed_plan({
+      _params: {
+        _app_id: "materialize-v2-protein-retry-after-tracker-main",
+        _env: "test",
+      },
+    });
+    const retry_state =
+      states.get(state_key("materialize-v2-protein-retry-after-tracker-main", "test"))!;
+    assert.equal(first_retry_attempt._ok, false);
+    assert.equal(first_retry_attempt._status, "partial_failed");
+    assert.equal(
+      first_retry_attempt._next_action?._stage_id,
+      "ensure-views",
+      JSON.stringify(first_retry_attempt._next_action),
+    );
+    assert.equal(first_retry_attempt._next_action?._recoverable, true);
+    assert.equal(retry_state.pushed_views.includes("tracker_main"), true);
+    assert.ok(retry_state.entities[v2_entity_id]._schema.protein_grams);
+    assert.equal(retry_state.entities[v2_entity_id]._schema.total_daily_protein_grams, undefined);
+    assert.equal(
+      find_json_object_by_id(retry_state.views.tracker_main, `tracker-field-${v2_entity_id}-total_daily_protein_grams`),
+      null,
+    );
+    assert.equal(
+      find_json_object_by_id(retry_state.views.tracker_main, "tracker_main-current-total")?._items?.[0]?._field,
+      "protein_grams",
+    );
+    assert.equal(retry_state.views.tracker_history, undefined);
+    assert.equal(retry_state.generated_view_operations.length, 1);
+    const retry_entities_after_failure = retry_state.set_entities.length;
+    const retry_flows_after_failure = retry_state.set_flows.length;
+
+    const second_retry_attempt = await (module as any)._materialize_confirmed_plan({
+      _params: {
+        _app_id: "materialize-v2-protein-retry-after-tracker-main",
+        _env: "test",
+      },
+    });
+    assert.equal(second_retry_attempt._ok, true, JSON.stringify(second_retry_attempt._next_action ?? second_retry_attempt._stages));
+    assert.equal(second_retry_attempt._status, "completed");
+    assert.equal(retry_state.set_entities.length, retry_entities_after_failure);
+    assert.equal(retry_state.set_flows.length, retry_flows_after_failure);
+    assert.equal(retry_state.pushed_views.filter((view_id: string) => view_id === "tracker_main").length, 2);
+    assert.equal(retry_state.pushed_views.includes("tracker_history"), true);
+    assert_unique_xui_object_ids(retry_state.views.tracker_main);
+    assert_unique_xui_object_ids(retry_state.views.tracker_history);
+    assert.equal(retry_state.entry_view_id, "tracker_main");
+    (module as any).planner.plan_app = original_planner_plan_app;
 
     add_state({
       app_id: "materialize-stale-runtime-entity-not-found",
@@ -11089,6 +12135,2852 @@ async function analyze_prompt(
   return validation._output;
 }
 
+function planner_v2_concept(input: {
+  _id: string;
+  _kind: XVibePlannerV2SemanticInterpretation["_concepts"][number]["_kind"];
+  _label: string;
+  _description?: string;
+  _attributes?: Record<string, unknown>;
+  _relations?: XVibePlannerV2SemanticInterpretation["_concepts"][number]["_relations"];
+}): XVibePlannerV2SemanticInterpretation["_concepts"][number] {
+  return {
+    _concept_id: input._id,
+    _kind: input._kind,
+    _label: input._label,
+    ...(input._description ? { _description: input._description } : {}),
+    ...(input._attributes ? { _attributes: input._attributes } : {}),
+    ...(input._relations ? { _relations: input._relations } : {}),
+    _aliases: [],
+    _provenance: {
+      _source: "model",
+      _confidence: {
+        _score: 0.86,
+      },
+    },
+  };
+}
+
+function planner_v2_semantic_fixture(
+  purpose: string,
+  concepts: XVibePlannerV2SemanticInterpretation["_concepts"],
+  domain_label?: string,
+): XVibePlannerV2SemanticInterpretation {
+  return {
+    _type: "xvibe-planner-v2-semantic-interpretation",
+    _purpose: purpose,
+    _summary: purpose,
+    ...(domain_label ? { _domain_label: domain_label } : {}),
+    _concepts: concepts,
+    _unresolved_information: [],
+    _confidence: {
+      _score: 0.88,
+      _reason: "test fixture semantic interpretation",
+    },
+    _provenance: {
+      _source: "model",
+      _confidence: {
+        _score: 0.88,
+      },
+    },
+  };
+}
+
+function planner_v2_fixture_for_message(message: string): XVibePlannerV2SemanticInterpretation {
+  const normalized = message.toLocaleLowerCase();
+  if (
+    normalized.includes("protein") &&
+    normalized.includes("for each entry") &&
+    normalized.includes("when i ate")
+  ) {
+    return planner_v2_semantic_fixture(
+      "Track daily protein intake by food entry",
+      [
+        planner_v2_concept({
+          _id: "record_food_entry",
+          _kind: "record",
+          _label: "food entry",
+        }),
+        planner_v2_concept({
+          _id: "metric_total_daily_protein_grams",
+          _kind: "metric",
+          _label: "total daily protein grams",
+          _attributes: {
+            _metric_role: "derived",
+            _operation: "sum",
+            _period: "daily",
+          },
+          _relations: [
+            {
+              _relation: "sum_of",
+              _target_concept_id: "metric_protein_per_entry_grams",
+            },
+          ],
+        }),
+        planner_v2_concept({
+          _id: "metric_protein_per_entry_grams",
+          _kind: "metric",
+          _label: "protein per entry grams",
+          _attributes: {
+            _metric_role: "source",
+            _unit: "grams",
+          },
+        }),
+        planner_v2_concept({
+          _id: "unit_grams",
+          _kind: "unit",
+          _label: "grams",
+        }),
+        planner_v2_concept({
+          _id: "time_daily",
+          _kind: "time",
+          _label: "daily",
+        }),
+        planner_v2_concept({
+          _id: "time_when_eaten",
+          _kind: "time",
+          _label: "when eaten",
+        }),
+        planner_v2_concept({
+          _id: "action_log_food_entry",
+          _kind: "action",
+          _label: "log food entry",
+        }),
+      ],
+      "nutrition tracking",
+    );
+  }
+  if (normalized.includes("protein")) {
+    return planner_v2_semantic_fixture(
+      "Track daily protein intake",
+      [
+        planner_v2_concept({
+          _id: "record_protein_intake_entry",
+          _kind: "record",
+          _label: "protein intake entry",
+        }),
+        planner_v2_concept({
+          _id: "metric_protein",
+          _kind: "metric",
+          _label: "protein",
+        }),
+        planner_v2_concept({
+          _id: "unit_grams",
+          _kind: "unit",
+          _label: "grams",
+        }),
+        planner_v2_concept({
+          _id: "time_daily",
+          _kind: "time",
+          _label: "daily",
+        }),
+        planner_v2_concept({
+          _id: "action_log_intake",
+          _kind: "action",
+          _label: "log intake",
+        }),
+        planner_v2_concept({
+          _id: "action_review_history",
+          _kind: "action",
+          _label: "review history",
+        }),
+        planner_v2_concept({
+          _id: "goal_daily_target",
+          _kind: "goal",
+          _label: "daily target",
+        }),
+      ],
+      "nutrition tracking",
+    );
+  }
+  if (normalized.includes("calories")) {
+    return planner_v2_semantic_fixture(
+      "Track daily calorie intake",
+      [
+        planner_v2_concept({
+          _id: "record_calorie_entry",
+          _kind: "record",
+          _label: "calorie entry",
+        }),
+        planner_v2_concept({
+          _id: "metric_calories",
+          _kind: "metric",
+          _label: "calories",
+        }),
+        planner_v2_concept({
+          _id: "time_daily",
+          _kind: "time",
+          _label: "daily",
+        }),
+      ],
+      "nutrition tracking",
+    );
+  }
+  if (normalized.includes("monthly sales")) {
+    return planner_v2_semantic_fixture(
+      "Show monthly sales, active customers, and revenue growth",
+      [
+        planner_v2_concept({
+          _id: "metric_sales",
+          _kind: "metric",
+          _label: "sales",
+        }),
+        planner_v2_concept({
+          _id: "metric_active_customers",
+          _kind: "metric",
+          _label: "active customers",
+        }),
+        planner_v2_concept({
+          _id: "metric_revenue_growth",
+          _kind: "metric",
+          _label: "revenue growth",
+        }),
+        planner_v2_concept({
+          _id: "time_monthly",
+          _kind: "time",
+          _label: "monthly",
+        }),
+      ],
+      "business metrics",
+    );
+  }
+  if (normalized.includes("deploying xpell applications")) {
+    return planner_v2_semantic_fixture(
+      "Manage Xpell application deployments and status checks from a CLI",
+      [
+        planner_v2_concept({
+          _id: "domain_deployment",
+          _kind: "domain",
+          _label: "deployment",
+        }),
+        planner_v2_concept({
+          _id: "entity_xpell_application",
+          _kind: "entity",
+          _label: "Xpell application",
+        }),
+        planner_v2_concept({
+          _id: "action_deploy_application",
+          _kind: "action",
+          _label: "deploy application",
+        }),
+        planner_v2_concept({
+          _id: "action_check_deployment_status",
+          _kind: "action",
+          _label: "check deployment status",
+        }),
+        planner_v2_concept({
+          _id: "concept_cli",
+          _kind: "action",
+          _label: "CLI command surface",
+        }),
+      ],
+      "deployment tooling",
+    );
+  }
+  if (normalized.includes("bonsai")) {
+    return planner_v2_semantic_fixture(
+      "Track watering and pruning for bonsai trees",
+      [
+        planner_v2_concept({
+          _id: "entity_bonsai_tree",
+          _kind: "entity",
+          _label: "bonsai tree",
+        }),
+        planner_v2_concept({
+          _id: "record_care_event",
+          _kind: "record",
+          _label: "care event",
+        }),
+        planner_v2_concept({
+          _id: "action_water_tree",
+          _kind: "action",
+          _label: "water tree",
+        }),
+        planner_v2_concept({
+          _id: "action_prune_tree",
+          _kind: "action",
+          _label: "prune tree",
+        }),
+        planner_v2_concept({
+          _id: "time_when",
+          _kind: "time",
+          _label: "when care happened",
+        }),
+      ],
+      "bonsai care",
+    );
+  }
+  if (normalized.includes("water") && normalized.includes("total")) {
+    return planner_v2_semantic_fixture(
+      "Track daily water intake",
+      [
+        planner_v2_concept({
+          _id: "record_water_entry",
+          _kind: "record",
+          _label: "water entry",
+        }),
+        planner_v2_concept({
+          _id: "metric_total_daily_water_milliliters",
+          _kind: "metric",
+          _label: "total daily water milliliters",
+          _attributes: {
+            _metric_role: "derived",
+            _operation: "sum",
+            _period: "daily",
+          },
+          _relations: [
+            {
+              _relation: "sum_of",
+              _target_concept_id: "metric_water_per_entry_milliliters",
+            },
+          ],
+        }),
+        planner_v2_concept({
+          _id: "metric_water_per_entry_milliliters",
+          _kind: "metric",
+          _label: "water per entry milliliters",
+          _attributes: {
+            _metric_role: "source",
+            _unit: "milliliters",
+          },
+        }),
+        planner_v2_concept({
+          _id: "unit_milliliters",
+          _kind: "unit",
+          _label: "milliliters",
+        }),
+        planner_v2_concept({
+          _id: "time_daily",
+          _kind: "time",
+          _label: "daily",
+        }),
+      ],
+      "hydration tracking",
+    );
+  }
+  if (normalized.includes("run") && normalized.includes("total distance")) {
+    return planner_v2_semantic_fixture(
+      "Track daily running distance",
+      [
+        planner_v2_concept({
+          _id: "record_run",
+          _kind: "record",
+          _label: "run",
+        }),
+        planner_v2_concept({
+          _id: "metric_total_daily_distance_kilometers",
+          _kind: "metric",
+          _label: "total daily distance kilometers",
+          _attributes: {
+            _metric_role: "derived",
+            _operation: "sum",
+            _period: "daily",
+          },
+          _relations: [
+            {
+              _relation: "sum_of",
+              _target_concept_id: "metric_distance_per_run_kilometers",
+            },
+          ],
+        }),
+        planner_v2_concept({
+          _id: "metric_distance_per_run_kilometers",
+          _kind: "metric",
+          _label: "distance per run kilometers",
+          _attributes: {
+            _metric_role: "source",
+            _unit: "kilometers",
+          },
+        }),
+        planner_v2_concept({
+          _id: "unit_kilometers",
+          _kind: "unit",
+          _label: "kilometers",
+        }),
+        planner_v2_concept({
+          _id: "time_daily",
+          _kind: "time",
+          _label: "daily",
+        }),
+      ],
+      "activity tracking",
+    );
+  }
+  if (normalized.includes("kilometers")) {
+    return planner_v2_semantic_fixture(
+      "Track daily running distance",
+      [
+        planner_v2_concept({
+          _id: "record_distance_entry",
+          _kind: "record",
+          _label: "distance entry",
+        }),
+        planner_v2_concept({
+          _id: "metric_distance",
+          _kind: "metric",
+          _label: "distance",
+        }),
+        planner_v2_concept({
+          _id: "unit_kilometers",
+          _kind: "unit",
+          _label: "kilometers",
+        }),
+        planner_v2_concept({
+          _id: "time_daily",
+          _kind: "time",
+          _label: "daily",
+        }),
+      ],
+      "activity tracking",
+    );
+  }
+  if (normalized.includes("ambiguous metrics")) {
+    return planner_v2_semantic_fixture(
+      "Track a record with ambiguous metrics",
+      [
+        planner_v2_concept({
+          _id: "record_metric_entry",
+          _kind: "record",
+          _label: "metric entry",
+        }),
+        planner_v2_concept({
+          _id: "metric_first_amount",
+          _kind: "metric",
+          _label: "first amount",
+        }),
+        planner_v2_concept({
+          _id: "metric_second_amount",
+          _kind: "metric",
+          _label: "second amount",
+        }),
+      ],
+      "ambiguous tracking",
+    );
+  }
+  if (normalized.includes("insufficient semantics") || normalized.includes("make a tracker")) {
+    return planner_v2_semantic_fixture(
+      "Track an unspecified item",
+      [],
+      "unspecified tracking",
+    );
+  }
+  return planner_v2_semantic_fixture(
+    "Track a generic thing",
+    [
+      planner_v2_concept({
+        _id: "record_generic_entry",
+        _kind: "record",
+        _label: "generic entry",
+      }),
+    ],
+  );
+}
+
+function planner_v2_semantic_fixture_generate_json(input: {
+  _calls?: XVibePlannerV2SemanticGenerateJsonInput[];
+  _malformed?: boolean;
+} = {}): XVibePlannerV2SemanticGenerateJson {
+  return async (generate_input) => {
+    input._calls?.push(generate_input);
+    if (input._malformed) {
+      return {
+        _text: JSON.stringify({
+          _purpose: "invalid executable semantic output",
+          _module: "xvibe",
+          _op: "generate-app",
+          _params: {},
+        }),
+      };
+    }
+    return {
+      _text: JSON.stringify(planner_v2_fixture_for_message(generate_input.prompt)),
+    };
+  };
+}
+
+function planner_v2_canonical_from_result(
+  result: Awaited<ReturnType<XVibeIntentEngine["analyze"]>>,
+): XVibePlannerV2CanonicalApplicationPlan {
+  assert.equal(result._ok, true);
+  assert.equal(result._processor, "PlannerStrategyRouter");
+  const plan = result._intent?._artifact_request as XVibeInitialPlanningOutput | undefined;
+  assert.ok(plan, "V2 plan missing");
+  assert.equal(plan._planner_version, "v2");
+  const canonical = plan._canonical_application_plan;
+  assert.ok(canonical, "V2 canonical plan missing");
+  const validation =
+    validate_xvibe_planner_v2_canonical_application_plan(canonical);
+  assert.equal(
+    validation._ok,
+    true,
+    validation._ok ? "" : validation._errors.join(","),
+  );
+  if (!validation._ok) throw new Error(validation._errors.join(","));
+  return validation._value;
+}
+
+function planner_v2_concept_text(
+  canonical: XVibePlannerV2CanonicalApplicationPlan,
+): string {
+  return JSON.stringify(canonical._intent?._concepts ?? canonical._concepts)
+    .toLocaleLowerCase();
+}
+
+function planner_v2_primary_entity(
+  canonical: XVibePlannerV2CanonicalApplicationPlan,
+) {
+  const entity = canonical._compiled_application._entities[0];
+  assert.ok(entity, "Planner V2 canonical plan missing primary entity");
+  return entity;
+}
+
+function planner_v2_field_ids(
+  canonical: XVibePlannerV2CanonicalApplicationPlan,
+): string[] {
+  return planner_v2_primary_entity(canonical)._fields ?? [];
+}
+
+function assert_planner_v2_tracker_source_metric(input: {
+  _canonical: XVibePlannerV2CanonicalApplicationPlan;
+  _field_id: string;
+  _derived_field_pattern: RegExp;
+  _aggregation_title?: string;
+}): void {
+  const entity = planner_v2_primary_entity(input._canonical);
+  const fields = entity._fields ?? [];
+  assert.ok(fields.includes(input._field_id), `${input._field_id} missing`);
+  assert.equal(
+    fields.some((field_id) => input._derived_field_pattern.test(field_id)),
+    false,
+    "derived metric was persisted as an entity field",
+  );
+  assert.equal(
+    (entity._fields_detailed ?? []).filter((field) => field._type === "number").length,
+    1,
+    "tracker should persist exactly one source metric field",
+  );
+  const aggregation = input._canonical._compiled_application._tracker?._aggregations[0];
+  assert.equal(aggregation?._operation, "sum");
+  assert.equal(aggregation?._metric_field_id, input._field_id);
+  assert.equal(aggregation?._period, "daily");
+  if (input._aggregation_title) {
+    assert.equal(aggregation?._label, input._aggregation_title);
+  }
+}
+
+async function assert_planner_version_phase1_contracts(): Promise<void> {
+  const default_result = await new XVibeIntentEngine().analyze({
+    _message: "I want to build shopping list for myself",
+    _runtime_context: {
+      _app_id: "planner-version-default",
+      _env: "default",
+      _stage: "planning",
+    },
+  });
+  assert.equal(default_result._ok, true);
+  assert.equal(default_result._processor, "PlanningProcessor");
+  const default_plan = default_result._intent?._artifact_request;
+  assert.ok(default_plan && typeof default_plan === "object");
+  assert.equal(default_plan._planner_version, undefined);
+  assert.equal(normalize_xvibe_planner_version(default_plan._planner_version), "v1");
+
+  const explicit_v1_result = await new XVibeIntentEngine().analyze({
+    _message: "I want to build shopping list for myself",
+    _runtime_context: {
+      _app_id: "planner-version-explicit-v1",
+      _env: "default",
+      _stage: "planning",
+      _planner_version: "v1",
+    },
+  });
+  assert.equal(explicit_v1_result._ok, true);
+  assert.equal(explicit_v1_result._processor, "PlanningProcessor");
+  assert.equal(explicit_v1_result._intent?._artifact_request?._planner_version, "v1");
+  assert.equal(
+    explicit_v1_result._intent?._artifact_request?._inferred_archetype,
+    default_plan._inferred_archetype,
+  );
+  assert.equal(
+    explicit_v1_result._intent?._artifact_request?._current_question?._id,
+    default_plan._current_question?._id,
+  );
+
+  const explicit_v2_result = await new XVibeIntentEngine({
+    _planner_v2_generate_json: planner_v2_semantic_fixture_generate_json(),
+  }).analyze({
+    _message: "I want to track a thing",
+    _runtime_context: {
+      _app_id: "planner-version-explicit-v2",
+      _env: "default",
+      _stage: "planning",
+      _planner_version: "v2",
+      _runtime_assets: {
+        _starter: {
+          _id: "list",
+          _title: "List / Tracker",
+          _entry_view_id: "main",
+        },
+      },
+    },
+  });
+  assert.equal(explicit_v2_result._ok, true);
+  assert.equal(explicit_v2_result._processor, "PlannerStrategyRouter");
+  assert.equal(explicit_v2_result._intent?._reason, "planner_v2_semantic_interpreted");
+  const v2_plan = explicit_v2_result._intent?._artifact_request;
+  assert.equal(v2_plan?._planner_version, "v2");
+  assert.equal(v2_plan?._planning_status, "complete");
+  assert.equal((v2_plan as any)?._metadata?._semantic_status, "interpreted");
+  assert.equal((v2_plan as any)?._metadata?._readiness_status, "ready_for_confirmation");
+  assert.equal(v2_plan?._canonical_application_plan?._planner_version, "v2");
+  assert.equal(
+    v2_plan?._canonical_application_plan?._capability_plan?._starter_shape,
+    "tracker",
+  );
+  const v2_plan_validation =
+    validate_xvibe_planner_v2_canonical_application_plan(
+      v2_plan?._canonical_application_plan,
+    );
+  assert.equal(
+    v2_plan_validation._ok,
+    true,
+    v2_plan_validation._ok ? "" : v2_plan_validation._errors.join(","),
+  );
+
+  const starter_contract = create_xvibe_planner_v2_starter_capability_contract({
+    _starter_id: "dashboard",
+    _title: "Dashboard",
+    _entry_view_id: "main",
+  });
+  assert.equal(starter_contract._shape, "dashboard");
+  assert.equal(
+    starter_contract._capabilities.some((capability) =>
+      capability._kind === "visualization"
+    ),
+    true,
+  );
+  const starter_validation =
+    validate_xvibe_planner_v2_starter_capability_contract(starter_contract);
+  assert.equal(
+    starter_validation._ok,
+    true,
+    starter_validation._ok ? "" : starter_validation._errors.join(","),
+  );
+
+  const canonical: XVibePlannerV2CanonicalApplicationPlan =
+    create_xvibe_planner_v2_empty_canonical_application_plan({
+      _starter_capability_contract: starter_contract,
+      _blocker_id: "phase1",
+      _blocker_message: "V2 phase 1 contract validation.",
+    });
+  const canonical_validation =
+    validate_xvibe_planner_v2_canonical_application_plan(canonical);
+  assert.equal(
+    canonical_validation._ok,
+    true,
+    canonical_validation._ok ? "" : canonical_validation._errors.join(","),
+  );
+
+  const resolution = resolve_xvibe_planner_version({
+    _runtime_context: {
+      _current_project_plan: {
+        _planner_version: "v2",
+      },
+    },
+  });
+  assert.equal(resolution._planner_version, "v2");
+  assert.equal(resolution._source, "current-project-plan");
+}
+
+async function assert_planner_version_survives_conversation_draft(): Promise<void> {
+  const original_get_module = (_x as any).getModule;
+  const work_folder = await mkdtemp(path.join(tmpdir(), "xvibe-planner-version-"));
+  try {
+    (_x as any).getModule = (name: string) => {
+      if (name === "server-xvm") return { _work_folder: work_folder };
+      return typeof original_get_module === "function"
+        ? original_get_module.call(_x, name)
+        : undefined;
+    };
+
+    const conversation = await ConversationManager.createConversation({
+      _params: {
+        _app_id: "planner-version-app",
+        _env: "test",
+        _conversation_id: "planner-version-chat",
+      },
+    } as any);
+    assert.equal(conversation._ok, true);
+
+    const result = await new XVibeIntentEngine({
+      _planner_v2_generate_json: planner_v2_semantic_fixture_generate_json(),
+    }).analyze({
+      _message: "I want to track a generic thing",
+      _conversation_id: "planner-version-chat",
+      _runtime_context: {
+        _app_id: "planner-version-app",
+        _env: "test",
+        _stage: "planning",
+        _planner_version: "v2",
+        _conversation_id: "planner-version-chat",
+      },
+    });
+    assert.equal(result._ok, true);
+    assert.equal(result._processor, "PlannerStrategyRouter");
+
+    const draft = ConversationManager.readPlanningDraft({
+      _app_id: "planner-version-app",
+      _env: "test",
+      _conversation_id: "planner-version-chat",
+    });
+    assert.equal(draft?._planner_version, "v2");
+    assert.equal(
+      (draft?._canonical_application_plan as any)?._planner_version,
+      "v2",
+    );
+  } finally {
+    (_x as any).getModule = original_get_module;
+    await rm(work_folder, { recursive: true, force: true });
+  }
+}
+
+async function assert_end_planning_persists_manual_lifecycle_and_bypasses_planner_v2(): Promise<void> {
+  const original_get_module = (_x as any).getModule;
+  const original_execute = (_x as any).execute;
+  const work_folder = await mkdtemp(path.join(tmpdir(), "xvibe-end-planning-"));
+  const execute_calls: any[] = [];
+  try {
+    (_x as any).getModule = (name: string) => {
+      if (name === "server-xvm") return { _work_folder: work_folder };
+      return typeof original_get_module === "function"
+        ? original_get_module.call(_x, name)
+        : undefined;
+    };
+    (_x as any).execute = async (cmd: any) => {
+      execute_calls.push(cmd);
+      if (cmd._module === "server-xvm" && cmd._op === "patch-project-memory") {
+        return {
+          _ok: true,
+          _result: {
+            _memory: {
+              _version: 1,
+              _stage: cmd._params._patch._stage,
+              _vision: "",
+              _goal: cmd._params._patch._goal ?? "",
+              _current_focus: "",
+              _completed: [],
+              _achievements: [],
+              _milestones: [],
+              _parking_lot: [],
+              _decisions: cmd._params._patch._decisions ?? [],
+              _notes: [],
+              _updated_at: "2026-09-12T00:00:00.000Z",
+              ...cmd._params._patch,
+            },
+          },
+        };
+      }
+      throw new Error(`Unexpected command ${cmd._module}.${cmd._op}`);
+    };
+
+    const conversation = await ConversationManager.createConversation({
+      _params: {
+        _app_id: "gator",
+        _env: "test",
+        _conversation_id: "manual-planning-chat",
+      },
+    } as any);
+    assert.equal(conversation._ok, true);
+
+    const blocked_draft = {
+      _contract_version: XVIBE_INITIAL_PLANNING_CONTRACT_VERSION,
+      _type: "project-plan",
+      _stage: "planning",
+      _planner_version: "v2",
+      _planning_status: "blocked",
+      _status: "blocked",
+      _goal: "Build a legal case audit app",
+      _summary: "Audit legal cases for risk, deadlines, and missing evidence.",
+      _questions: [
+        {
+          _id: "case_scope",
+          _label: "Case scope",
+          _type: "single_choice",
+          _question: "Should this audit one case or a portfolio of cases?",
+          _required: true,
+          _options: [
+            { _id: "single_case", _label: "One case" },
+            { _id: "portfolio", _label: "Portfolio" },
+          ],
+        },
+      ],
+      _answers: {},
+      _unanswered: ["case_scope"],
+      _unanswered_required_question_ids: ["case_scope"],
+      _current_question: {
+        _id: "case_scope",
+        _label: "Case scope",
+        _type: "single_choice",
+        _question: "Should this audit one case or a portfolio of cases?",
+        _required: true,
+        _options: [
+          { _id: "single_case", _label: "One case" },
+          { _id: "portfolio", _label: "Portfolio" },
+        ],
+      },
+      _proposed: {
+        _entities: [{ _id: "case_audit", _title: "Case Audit" }],
+        _views: [{ _id: "main", _title: "Legal Case Audit" }],
+        _flows: [],
+        _server_modules: [],
+      },
+      _canonical_application_plan: {
+        _type: "xvibe-planner-v2-canonical-application-plan",
+        _contract_version: 1,
+        _planner_version: "v2",
+        _intent: null,
+        _concepts: [],
+        _capability_plan: null,
+        _decisions: [],
+        _compiled_application: {
+          _entities: [],
+          _views: [],
+          _flows: [],
+          _modules: [],
+        },
+        _questions: [],
+        _readiness: {
+          _status: "blocked",
+          _ready: false,
+          _blockers: [
+            {
+              _id: "required_decision_unresolved:case_scope",
+              _message: "Required decision remains unresolved: Case scope.",
+            },
+          ],
+          _warnings: [],
+        },
+      },
+    };
+
+    ConversationManager.writePlanningDraft({
+      _app_id: "gator",
+      _env: "test",
+      _conversation_id: "manual-planning-chat",
+      _draft: blocked_draft,
+    });
+
+    const module = new XVibeModule();
+    const end_result = await (module as any)._end_planning({
+      _params: {
+        _app_id: "gator",
+        _env: "test",
+        _conversation_id: "manual-planning-chat",
+      },
+    });
+    assert.equal(end_result._ok, true);
+    assert.equal(end_result._result._operation, "end-planning");
+    assert.equal(end_result._result._confirmed, false);
+    assert.equal(end_result._result._runtime_lifecycle._status, "completed");
+    assert.equal(end_result._result._runtime_lifecycle._phase, "manual");
+    assert.equal(end_result._result._memory._stage, "completed");
+    assert.equal(end_result._result._memory._initial_planning_lifecycle._phase, "manual");
+    assert.equal(end_result._result._memory._confirmed_initial_plan, undefined);
+
+    const stored_draft = ConversationManager.readPlanningDraft({
+      _app_id: "gator",
+      _env: "test",
+      _conversation_id: "manual-planning-chat",
+    });
+    assert.equal(stored_draft?._goal, blocked_draft._goal);
+    assert.deepEqual(stored_draft?._unanswered, ["case_scope"]);
+    assert.equal((stored_draft?._canonical_application_plan as any)?._planner_version, "v2");
+    assert.equal((stored_draft?._runtime_lifecycle as any)?._status, "completed");
+    assert.equal((stored_draft?._runtime_lifecycle as any)?._phase, "manual");
+
+    assert.equal(
+      execute_calls.some((cmd) =>
+        String(cmd._op ?? "").includes("generate") ||
+        String(cmd._op ?? "").includes("materialize") ||
+        String(cmd._op ?? "").includes("build")
+      ),
+      false,
+    );
+    assert.equal(
+      execute_calls.filter((cmd) =>
+        cmd._module === "server-xvm" &&
+        cmd._op === "patch-project-memory" &&
+        cmd._params?._patch?._stage === "completed"
+      ).length,
+      1,
+    );
+
+    const post_end_route = await new XVibeIntentEngine({
+      _planner_v2_generate_json: planner_v2_semantic_fixture_generate_json(),
+    }).analyze({
+      _message: "Change the main title to Legal Case Audit",
+      _conversation_id: "manual-planning-chat",
+      _runtime_context: {
+        _app_id: "gator",
+        _env: "test",
+        _stage: "completed",
+        _planner_version: "v2",
+        _conversation_id: "manual-planning-chat",
+        _project_memory: end_result._result._memory,
+        _current_project_plan: stored_draft,
+      },
+    });
+    assert.notEqual(post_end_route._processor, "PlannerStrategyRouter");
+    assert.notEqual(post_end_route._processor, "PlanningSessionProcessor");
+    assert.notEqual(post_end_route._intent?._artifact_type, "project-plan");
+
+    execute_calls.length = 0;
+    const resume_result = await (module as any)._resume_planning({
+      _params: {
+        _app_id: "gator",
+        _env: "test",
+        _conversation_id: "manual-planning-chat",
+      },
+    });
+    assert.equal(resume_result._ok, true);
+    assert.equal(resume_result._result._operation, "resume-planning");
+    assert.equal(resume_result._result._runtime_lifecycle._status, "planning");
+    assert.equal(resume_result._result._memory._stage, "planning");
+  } finally {
+    (_x as any).getModule = original_get_module;
+    (_x as any).execute = original_execute;
+    await rm(work_folder, { recursive: true, force: true });
+  }
+}
+
+async function analyze_planner_v2_semantic(input: {
+  _message: string;
+  _starter_id: string;
+  _starter_title?: string;
+  _calls?: XVibePlannerV2SemanticGenerateJsonInput[];
+  _malformed?: boolean;
+  _current_plan?: XVibePlannerV2CanonicalApplicationPlan;
+}): Promise<Awaited<ReturnType<XVibeIntentEngine["analyze"]>>> {
+  return new XVibeIntentEngine({
+    _planner_v2_generate_json: planner_v2_semantic_fixture_generate_json({
+      _calls: input._calls,
+      _malformed: input._malformed,
+    }),
+  }).analyze({
+    _message: input._message,
+    _runtime_context: {
+      _app_id: `planner-v2-semantic-${input._starter_id}`,
+      _env: "test",
+      _stage: "planning",
+      _planner_version: "v2",
+      ...(input._current_plan
+        ? {
+          _current_project_plan: {
+            _planner_version: "v2",
+            _canonical_application_plan: input._current_plan,
+          },
+        }
+        : {}),
+      _runtime_assets: {
+        _starter: {
+          _id: input._starter_id,
+          ...(input._starter_title ? { _title: input._starter_title } : {}),
+          _entry_view_id: "main",
+        },
+      },
+    },
+  });
+}
+
+async function assert_planner_v2_semantic_interpreter_matrix(): Promise<void> {
+  const protein_calls: XVibePlannerV2SemanticGenerateJsonInput[] = [];
+  const protein_result = await analyze_planner_v2_semantic({
+    _starter_id: "list",
+    _starter_title: "List / Tracker",
+    _message: "I want to track how many grams of protein I eat every day.",
+    _calls: protein_calls,
+  });
+  const protein_canonical = planner_v2_canonical_from_result(protein_result);
+  assert.equal(protein_canonical._intent?._purpose, "Track daily protein intake");
+  assert.equal(protein_result._intent?._artifact_request?._planning_status, "complete");
+  assert.equal(protein_result._intent?._artifact_request?._current_question, null);
+  assert.equal(protein_canonical._questions.length, 0);
+  assert.equal(protein_canonical._readiness._status, "ready_for_confirmation");
+  assert.equal(protein_canonical._readiness._ready, true);
+  assert.equal(protein_canonical._compiled_application._entities.length, 1);
+  assert.equal(protein_canonical._compiled_application._views.length, 2);
+  assert.ok(protein_canonical._compiled_application._flows.length >= 3);
+  assert.equal(protein_canonical._compiled_application._modules.length, 0);
+  assert.equal(protein_canonical._capability_plan?._starter_shape, "tracker");
+  assert.equal(
+    protein_canonical._capability_plan?._bindings.some((binding) =>
+      binding._capability_id === "record_collection" &&
+      binding._status === "planned"
+    ),
+    true,
+  );
+  assert.equal(
+    protein_canonical._capability_plan?._bindings.some((binding) =>
+      binding._capability_id === "goal_tracking" &&
+      binding._status === "missing_optional"
+    ),
+    true,
+  );
+  const protein_entity = protein_canonical._compiled_application._entities[0];
+  assert.equal(protein_entity._id, "protein_intake");
+  assert.ok(protein_entity._fields?.includes("protein_grams"));
+  assert.ok(protein_entity._fields?.includes("occurred_at"));
+  assert.equal(
+    protein_entity._fields_detailed?.find((field) => field._id === "protein_grams")?._type,
+    "number",
+  );
+  assert.equal(
+    protein_entity._fields_detailed?.find((field) => field._id === "protein_grams")
+      ?._unit_concept_id,
+    "unit_grams",
+  );
+  assert.equal(
+    protein_entity._fields_detailed?.find((field) => field._id === "occurred_at")?._type,
+    "datetime",
+  );
+  assert.equal(
+    protein_canonical._compiled_application._tracker?._aggregations.some((aggregation) =>
+      aggregation._metric_field_id === "protein_grams" &&
+      aggregation._period === "daily"
+    ),
+    true,
+  );
+  assert.equal(
+    protein_canonical._decisions.some((decision) =>
+      decision._id === "goal" &&
+      decision._state === "missing" &&
+      decision._required === false &&
+      decision._blocks_confirmation === false
+    ),
+    true,
+  );
+  const protein_text = planner_v2_concept_text(protein_canonical);
+  for (const expected of ["protein", "grams", "daily", "log intake", "review history"]) {
+    assert.ok(protein_text.includes(expected), expected);
+  }
+  assert.equal(JSON.stringify(protein_canonical).toLocaleLowerCase().includes("calorie"), false);
+  assert.equal(protein_text.includes("calorie"), false);
+  assert.equal(protein_calls.length, 1);
+  assert.equal(protein_calls[0].response_format.type, "json_object");
+  assert.equal(
+    (protein_calls[0].context._starter as any)._capability_contract._shape,
+    "tracker",
+  );
+  assert.equal(
+    JSON.stringify((protein_calls[0].context._starter as any)._capability_contract)
+      .toLocaleLowerCase()
+      .includes("protein"),
+    false,
+  );
+  assert.equal(
+    JSON.stringify(protein_result._intent?._artifact_request?._questions ?? [])
+      .toLocaleLowerCase()
+      .includes("what should this list manage"),
+    false,
+  );
+
+  const pc7_prompt =
+    "I want to track how many grams of protein I eat each day. For each entry, I want to record what I ate, how many grams of protein it had, and when I ate it.";
+  const pc7_result = await analyze_planner_v2_semantic({
+    _starter_id: "list",
+    _starter_title: "List / Tracker",
+    _message: pc7_prompt,
+  });
+  const pc7_canonical = planner_v2_canonical_from_result(pc7_result);
+  assert.equal(pc7_canonical._readiness._status, "ready_for_confirmation");
+  assert.deepEqual(
+    planner_v2_field_ids(pc7_canonical),
+    ["description", "protein_grams", "occurred_at", "notes"],
+  );
+  assert_planner_v2_tracker_source_metric({
+    _canonical: pc7_canonical,
+    _field_id: "protein_grams",
+    _derived_field_pattern: /total.*daily|daily.*total/u,
+    _aggregation_title: "Total Protein Today",
+  });
+  assert.equal(
+    pc7_canonical._compiled_application._tracker?._metric_field_ids.includes(
+      "total_daily_protein_grams",
+    ),
+    false,
+  );
+
+  const goal_answer_calls: XVibePlannerV2SemanticGenerateJsonInput[] = [];
+  const goal_answer_result = await analyze_planner_v2_semantic({
+    _starter_id: "list",
+    _message: "150 grams",
+    _current_plan: protein_canonical,
+    _calls: goal_answer_calls,
+  });
+  assert.equal(goal_answer_calls.length, 0);
+  assert.equal(goal_answer_result._intent?._reason, "planner_v2_answer_applied");
+  const goal_answer_canonical = planner_v2_canonical_from_result(goal_answer_result);
+  assert.equal(goal_answer_canonical._readiness._status, "ready_for_confirmation");
+  assert.equal(
+    goal_answer_canonical._decisions.find((decision) => decision._id === "goal")
+      ?._state,
+    "answered",
+  );
+  assert.equal(
+    goal_answer_canonical._compiled_application._tracker?._goal_tracking._enabled,
+    true,
+  );
+  assert.equal(
+    goal_answer_canonical._compiled_application._tracker?._goal_tracking._status,
+    "planned",
+  );
+
+  const goal_decline_calls: XVibePlannerV2SemanticGenerateJsonInput[] = [];
+  const goal_decline_result = await analyze_planner_v2_semantic({
+    _starter_id: "list",
+    _message: "no goal",
+    _current_plan: protein_canonical,
+    _calls: goal_decline_calls,
+  });
+  assert.equal(goal_decline_calls.length, 0);
+  const goal_decline_canonical = planner_v2_canonical_from_result(goal_decline_result);
+  assert.equal(goal_decline_canonical._readiness._status, "ready_for_confirmation");
+  assert.equal(
+    goal_decline_canonical._compiled_application._tracker?._goal_tracking._enabled,
+    false,
+  );
+  assert.equal(
+    goal_decline_canonical._compiled_application._tracker?._goal_tracking._status,
+    "declined",
+  );
+
+  const calorie_result = await analyze_planner_v2_semantic({
+    _starter_id: "list",
+    _message: "I want to track how many calories I eat every day.",
+  });
+  const calorie_canonical = planner_v2_canonical_from_result(calorie_result);
+  const calorie_text = planner_v2_concept_text(calorie_canonical);
+  assert.ok(calorie_text.includes("calorie"));
+  assert.equal(calorie_text.includes("protein"), false);
+  assert.ok(
+    calorie_canonical._compiled_application._entities[0]._fields?.includes("calories"),
+  );
+
+  const dashboard_result = await analyze_planner_v2_semantic({
+    _starter_id: "dashboard",
+    _starter_title: "Dashboard",
+    _message:
+      "I want a dashboard showing monthly sales, active customers and revenue growth.",
+  });
+  const dashboard_canonical = planner_v2_canonical_from_result(dashboard_result);
+  assert.equal(dashboard_canonical._capability_plan?._starter_shape, "dashboard");
+  const dashboard_text = planner_v2_concept_text(dashboard_canonical);
+  for (const expected of ["sales", "active customers", "revenue growth", "monthly"]) {
+    assert.ok(dashboard_text.includes(expected), expected);
+  }
+
+  const cli_result = await analyze_planner_v2_semantic({
+    _starter_id: "cli",
+    _starter_title: "CLI",
+    _message:
+      "I want a CLI for deploying Xpell applications and checking deployment status.",
+  });
+  const cli_canonical = planner_v2_canonical_from_result(cli_result);
+  assert.equal(cli_canonical._capability_plan?._starter_shape, "cli");
+  const cli_text = planner_v2_concept_text(cli_canonical);
+  for (const expected of ["deployment", "deploy application", "check deployment status", "cli"]) {
+    assert.ok(cli_text.includes(expected), expected);
+  }
+
+  const bonsai_result = await analyze_planner_v2_semantic({
+    _starter_id: "list",
+    _message: "I want to track when I water and prune my bonsai trees.",
+  });
+  const bonsai_canonical = planner_v2_canonical_from_result(bonsai_result);
+  assert.equal(bonsai_result._intent?._artifact_request?._current_question, null);
+  assert.equal(bonsai_canonical._readiness._status, "ready_for_confirmation");
+  const bonsai_text = planner_v2_concept_text(bonsai_canonical);
+  for (const expected of ["bonsai", "water tree", "prune tree", "care event"]) {
+    assert.ok(bonsai_text.includes(expected), expected);
+  }
+  assert.equal(bonsai_canonical._compiled_application._entities[0]._id, "care_event");
+  assert.ok(
+    bonsai_canonical._compiled_application._entities[0]._fields?.includes("bonsai_tree"),
+  );
+  assert.ok(
+    bonsai_canonical._compiled_application._entities[0]._fields?.includes("action_type"),
+  );
+  assert.equal(
+    bonsai_canonical._compiled_application._tracker?._history_enabled,
+    true,
+  );
+  assert.equal(
+    bonsai_canonical._compiled_application._tracker?._metric_field_ids.length,
+    0,
+  );
+
+  const distance_result = await analyze_planner_v2_semantic({
+    _starter_id: "list",
+    _message: "I want to track how many kilometers I run each day.",
+  });
+  const distance_canonical = planner_v2_canonical_from_result(distance_result);
+  assert.equal(distance_result._intent?._artifact_request?._current_question, null);
+  assert.equal(distance_canonical._readiness._status, "ready_for_confirmation");
+  const distance_entity = distance_canonical._compiled_application._entities[0];
+  assert.equal(distance_entity._id, "distance");
+  assert.ok(distance_entity._fields?.includes("distance_kilometers"));
+  assert.equal(
+    distance_entity._fields_detailed?.find((field) =>
+      field._id === "distance_kilometers"
+    )?._type,
+    "number",
+  );
+  assert.equal(
+    distance_canonical._compiled_application._tracker?._aggregations.some((aggregation) =>
+      aggregation._metric_field_id === "distance_kilometers" &&
+      aggregation._period === "daily"
+    ),
+    true,
+  );
+
+  const running_result = await analyze_planner_v2_semantic({
+    _starter_id: "list",
+    _message:
+      "I want to record each run distance in kilometers and see my total distance each day.",
+  });
+  const running_canonical = planner_v2_canonical_from_result(running_result);
+  assert.equal(running_canonical._readiness._status, "ready_for_confirmation");
+  assert.deepEqual(
+    planner_v2_field_ids(running_canonical),
+    ["description", "distance_kilometers", "occurred_at", "notes"],
+  );
+  assert_planner_v2_tracker_source_metric({
+    _canonical: running_canonical,
+    _field_id: "distance_kilometers",
+    _derived_field_pattern: /total.*distance|distance.*total/u,
+    _aggregation_title: "Total Distance Today",
+  });
+
+  const water_result = await analyze_planner_v2_semantic({
+    _starter_id: "list",
+    _message:
+      "I want to record each water entry in milliliters and see my total water each day.",
+  });
+  const water_canonical = planner_v2_canonical_from_result(water_result);
+  assert.equal(water_canonical._readiness._status, "ready_for_confirmation");
+  assert.deepEqual(
+    planner_v2_field_ids(water_canonical),
+    ["description", "water_milliliters", "occurred_at", "notes"],
+  );
+  assert_planner_v2_tracker_source_metric({
+    _canonical: water_canonical,
+    _field_id: "water_milliliters",
+    _derived_field_pattern: /total.*water|water.*total/u,
+    _aggregation_title: "Total Water Today",
+  });
+
+  const ambiguous_result = await analyze_planner_v2_semantic({
+    _starter_id: "list",
+    _message: "I want to track ambiguous metrics.",
+  });
+  const ambiguous_canonical = planner_v2_canonical_from_result(ambiguous_result);
+  assert.equal(ambiguous_result._intent?._artifact_request?._planning_status, "awaiting_answer");
+  assert.equal(ambiguous_canonical._readiness._status, "awaiting_decisions");
+  assert.equal(
+    ambiguous_canonical._questions[0]?._decision_id,
+    "primary_metric_source",
+  );
+  assert.deepEqual(
+    ambiguous_canonical._compiled_application._tracker?._metric_field_ids,
+    [],
+  );
+  assert.equal(
+    ambiguous_canonical._compiled_application._tracker?._aggregations.length,
+    0,
+  );
+  assert.equal(
+    planner_v2_field_ids(ambiguous_canonical).some((field_id) =>
+      field_id === "first_amount" || field_id === "second_amount"
+    ),
+    false,
+  );
+
+  const insufficient_result = await analyze_planner_v2_semantic({
+    _starter_id: "list",
+    _message: "I want to track insufficient semantics.",
+  });
+  const insufficient_canonical = planner_v2_canonical_from_result(insufficient_result);
+  assert.equal(insufficient_result._processor, "PlannerStrategyRouter");
+  assert.equal(insufficient_result._intent?._artifact_request?._planning_status, "awaiting_answer");
+  assert.equal(
+    insufficient_result._intent?._artifact_request?._current_question?._question,
+    "What do you want to record each time you use this tracker?",
+  );
+  assert.equal(insufficient_canonical._compiled_application._entities.length, 0);
+  assert.equal(
+    insufficient_canonical._decisions.some((decision) =>
+      decision._id === "primary_record" &&
+      decision._state === "missing" &&
+      decision._required === true
+    ),
+    true,
+  );
+
+  const vague_result = await analyze_planner_v2_semantic({
+    _starter_id: "list",
+    _message: "I want to make a tracker.",
+  });
+  const vague_canonical = planner_v2_canonical_from_result(vague_result);
+  assert.equal(vague_canonical._questions.length, 1);
+  assert.equal(vague_canonical._questions[0]._decision_id, "primary_record");
+  assert.equal(vague_canonical._readiness._status, "awaiting_decisions");
+  const vague_answer_calls: XVibePlannerV2SemanticGenerateJsonInput[] = [];
+  const vague_answer_result = await analyze_planner_v2_semantic({
+    _starter_id: "list",
+    _message: "My reading sessions.",
+    _current_plan: vague_canonical,
+    _calls: vague_answer_calls,
+  });
+  assert.equal(vague_answer_calls.length, 0);
+  assert.equal(vague_answer_result._intent?._reason, "planner_v2_answer_applied");
+  const vague_answer_canonical = planner_v2_canonical_from_result(vague_answer_result);
+  assert.equal(vague_answer_canonical._compiled_application._entities[0]._id, "reading_sessions");
+  assert.equal(vague_answer_canonical._questions.length, 0);
+  assert.equal(vague_answer_canonical._readiness._status, "ready_for_confirmation");
+  assert.equal(
+    vague_answer_canonical._decisions.find((decision) =>
+      decision._id === "primary_record"
+    )?._state,
+    "answered",
+  );
+  assert.equal(
+    insufficient_canonical._readiness._blockers.some((blocker) =>
+      blocker._id === "decision_primary_record_unresolved"
+    ),
+    true,
+  );
+
+  const invalid_result = await analyze_planner_v2_semantic({
+    _starter_id: "list",
+    _message: "I want to track malformed model output.",
+    _malformed: true,
+  });
+  assert.equal(invalid_result._ok, true);
+  assert.equal(invalid_result._processor, "PlannerStrategyRouter");
+  assert.equal(invalid_result._intent?._reason, "planner_v2_semantic_error");
+  const invalid_plan = invalid_result._intent?._artifact_request as XVibeInitialPlanningOutput;
+  assert.equal(invalid_plan._planner_version, "v2");
+  assert.equal((invalid_plan as any)._metadata?._semantic_status, "error");
+  assert.equal(invalid_plan._proposed_entities.length, 0);
+  assert.equal(invalid_plan._proposed_views.length, 0);
+  assert.equal(invalid_plan._proposed_flows.length, 0);
+  assert.equal(
+    invalid_plan._warnings.includes("planner_v2_semantic_interpretation_failed"),
+    true,
+  );
+
+  const semantic_validation = validate_xvibe_planner_v2_semantic_interpretation({
+    _value: planner_v2_fixture_for_message(
+      "I want to track how many grams of protein I eat every day.",
+    ),
+    _source_context: {
+      _message: "I want to track how many grams of protein I eat every day.",
+      _app_id: "planner-v2-semantic-validation",
+      _env: "test",
+      _starter_id: "list",
+      _starter_shape: "tracker",
+    },
+  });
+  assert.equal(
+    semantic_validation._ok,
+    true,
+    semantic_validation._ok ? "" : semantic_validation._errors.join(","),
+  );
+}
+
+async function assert_planner_v2_confirmation_and_generation_handoff(): Promise<void> {
+  const module = new XVibeModule();
+  const original_execute = (_x as any).execute;
+  const original_get_module = (_x as any).getModule;
+  const patch_calls: any[] = [];
+  let memory: any = {
+    _stage: "planning",
+  };
+
+  try {
+    (_x as any).getModule = (name: string) => {
+      if (name === "server-xvm") return { _work_folder: tmpdir() };
+      return typeof original_get_module === "function"
+        ? original_get_module.call(_x, name)
+        : undefined;
+    };
+    (_x as any).execute = async (cmd: any) => {
+      if (cmd._module === "server-xvm" && cmd._op === "patch-project-memory") {
+        patch_calls.push(cmd);
+        memory = {
+          ...memory,
+          ...JSON.parse(JSON.stringify(cmd._params._patch)),
+          _version: 1,
+          _updated_at: "2026-09-01T00:00:00.000Z",
+        };
+        return {
+          _ok: true,
+          _result: {
+            _memory: memory,
+          },
+        };
+      }
+      if (cmd._module === "server-xvm" && cmd._op === "get-project-memory") {
+        return {
+          _ok: true,
+          _result: {
+            _memory: memory,
+          },
+        };
+      }
+      throw new Error(`Unexpected command ${cmd._module}.${cmd._op}`);
+    };
+
+    const protein_result = await analyze_planner_v2_semantic({
+      _starter_id: "list",
+      _starter_title: "List / Tracker",
+      _message: "I want to track how many grams of protein I eat every day.",
+    });
+    const protein_plan = protein_result._intent?._artifact_request as XVibeInitialPlanningOutput;
+    const protein_canonical = planner_v2_canonical_from_result(protein_result);
+    assert.equal(protein_canonical._readiness._status, "ready_for_confirmation");
+    assert.equal(protein_plan._current_question, null);
+
+    const confirmation_validation =
+      validate_xvibe_planner_v2_confirmation_project_plan(protein_plan);
+    assert.equal(
+      confirmation_validation._ok,
+      true,
+      confirmation_validation._ok ? "" : confirmation_validation._errors.join(","),
+    );
+
+    const confirmed = await (module as any)._confirm_project_plan({
+      _params: {
+        _app_id: "planner-v2-confirm-protein",
+        _env: "test",
+        _conversation_id: "planning-chat",
+        _project_plan: protein_plan,
+      },
+    });
+    assert.equal(confirmed._ok, true);
+    assert.equal(confirmed._result._confirmed, true);
+    assert.equal(patch_calls.length, 1);
+    const protein_patch = patch_calls[0]._params._patch;
+    assert.equal(protein_patch._confirmed_planner_version, "v2");
+    assert.equal(protein_patch._confirmed_application_plan_v2._planner_version, "v2");
+    assert.equal(
+      protein_patch._confirmed_application_plan_v2._readiness._status,
+      "confirmed",
+    );
+    assert.equal(protein_patch._confirmed_application_plan_v2._questions.length, 0);
+    assert.equal(
+      protein_patch._planner_v2_generation_handoff._type,
+      "xvibe-planner-v2-generation-handoff",
+    );
+    assert.equal(protein_patch._semantic_generation_plan, undefined);
+    const confirmed_text = JSON.stringify(protein_patch).toLocaleLowerCase();
+    assert.ok(confirmed_text.includes("protein"));
+    assert.ok(confirmed_text.includes("grams"));
+    assert.equal(confirmed_text.includes("calorie"), false);
+    assert.equal(
+      confirmed._result._artifact_result._confirmed_application_plan_v2._planner_version,
+      "v2",
+    );
+    assert.equal(
+      confirmed._result._artifact_result._planner_v2_generation_handoff._planner_version,
+      "v2",
+    );
+
+    const protein_handoff =
+      read_xvibe_planner_v2_generation_handoff_from_project_memory(memory);
+    assert.equal(
+      protein_handoff?._ok,
+      true,
+      protein_handoff && !protein_handoff._ok ? protein_handoff._errors.join(",") : "",
+    );
+    if (!protein_handoff?._ok) throw new Error("missing protein handoff");
+    assert.equal(protein_handoff._handoff._planner_version, "v2");
+    assert.equal(protein_handoff._handoff._entities[0]._id, "protein_intake");
+    assert.ok(JSON.stringify(protein_handoff._handoff).toLocaleLowerCase().includes("protein"));
+    assert.equal(
+      JSON.stringify(protein_handoff._handoff).toLocaleLowerCase().includes("calorie"),
+      false,
+    );
+
+    protein_plan._canonical_application_plan = {
+      ...protein_plan._canonical_application_plan!,
+      _concepts: [],
+      _compiled_application: {
+        _entities: [],
+        _views: [],
+        _flows: [],
+        _modules: [],
+      },
+    } as XVibePlannerV2CanonicalApplicationPlan;
+    const authoritative_handoff =
+      read_xvibe_planner_v2_generation_handoff_from_project_memory(memory);
+    assert.equal(authoritative_handoff?._ok, true);
+    if (!authoritative_handoff?._ok) throw new Error("missing authoritative handoff");
+    assert.equal(authoritative_handoff._handoff._entities[0]._id, "protein_intake");
+
+    let legacy_planner_called = false;
+    (module as any).planner.plan_app = () => {
+      legacy_planner_called = true;
+      throw new Error("V1 planner must not run for confirmed V2 handoff");
+    };
+    const plan_app_result = await (module as any)._plan_app({
+      _params: {
+        _app_id: "planner-v2-confirm-protein",
+        _env: "test",
+        _prompt: "Build a calorie tracker instead",
+      },
+    });
+    assert.equal(plan_app_result._ok, true, JSON.stringify(plan_app_result));
+    assert.equal(legacy_planner_called, false);
+    assert.ok(plan_app_result._result._entity_ids.includes("protein_intake"));
+    assert.equal(
+      JSON.stringify(plan_app_result._result).toLocaleLowerCase().includes("calorie"),
+      false,
+    );
+
+    const post_confirm_calls: XVibePlannerV2SemanticGenerateJsonInput[] = [];
+    const post_confirm = await new XVibeIntentEngine({
+      _planner_v2_generate_json: planner_v2_semantic_fixture_generate_json({
+        _calls: post_confirm_calls,
+      }),
+    }).analyze({
+      _message: "Change it to something else.",
+      _runtime_context: {
+        _app_id: "planner-v2-confirm-protein",
+        _env: "test",
+        _stage: "planning",
+        _planner_version: "v2",
+        _project_memory: memory,
+      },
+    });
+    assert.equal(post_confirm._ok, true);
+    assert.notEqual(post_confirm._processor, "PlannerStrategyRouter");
+    assert.notEqual(post_confirm._intent?._reason, "planning_already_confirmed");
+    assert.notEqual(post_confirm._intent?._artifact_type, "project-plan");
+    assert.equal(post_confirm_calls.length, 0);
+
+    memory = {
+      _stage: "planning",
+    };
+    const blocked_result = await analyze_planner_v2_semantic({
+      _starter_id: "list",
+      _message: "I want to make a tracker.",
+    });
+    const blocked_plan = blocked_result._intent?._artifact_request as XVibeInitialPlanningOutput;
+    const blocked_confirmation = await (module as any)._confirm_project_plan({
+      _params: {
+        _app_id: "planner-v2-confirm-blocked",
+        _env: "test",
+        _conversation_id: "planning-chat",
+        _project_plan: blocked_plan,
+      },
+    });
+    assert.equal(blocked_confirmation._ok, false);
+    const blocked_error =
+      blocked_confirmation._result ?? blocked_confirmation._error;
+    const blocked_details =
+      blocked_error?._meta ?? blocked_error?._details ?? {};
+    assert.equal(blocked_error?._code, "E_PLANNING_INCOMPLETE");
+    assert.equal(blocked_details._planner_version, "v2");
+    assert.equal(blocked_details._recoverable, true);
+    assert.ok(blocked_details._errors.includes("planner_v2_not_ready_for_confirmation"));
+
+    const goal_omitted_handoff =
+      normalize_xvibe_confirmed_v2_plan_for_generation(
+        protein_patch._confirmed_application_plan_v2,
+      );
+    assert.equal(goal_omitted_handoff._ok, true);
+    if (!goal_omitted_handoff._ok) throw new Error("goal omitted handoff missing");
+    assert.equal(goal_omitted_handoff._handoff._tracker?._goal_tracking._enabled, false);
+    assert.equal(
+      goal_omitted_handoff._handoff._tracker?._goal_tracking._status,
+      "missing_optional",
+    );
+
+    memory = {
+      _stage: "planning",
+    };
+    const goal_answer_result = await analyze_planner_v2_semantic({
+      _starter_id: "list",
+      _message: "150 grams",
+      _current_plan: protein_canonical,
+    });
+    const goal_answer_plan = goal_answer_result._intent?._artifact_request as XVibeInitialPlanningOutput;
+    const confirmed_goal = await (module as any)._confirm_project_plan({
+      _params: {
+        _app_id: "planner-v2-confirm-goal",
+        _env: "test",
+        _conversation_id: "planning-chat",
+        _project_plan: goal_answer_plan,
+      },
+    });
+    assert.equal(confirmed_goal._ok, true);
+    const goal_patch = patch_calls[patch_calls.length - 1]._params._patch;
+    assert.equal(goal_patch._confirmed_application_plan_v2
+      ._compiled_application._tracker._goal_tracking._enabled, true);
+    assert.equal(goal_patch._planner_v2_generation_handoff
+      ._tracker._goal_tracking._value._amount, 150);
+    assert.equal(goal_patch._planner_v2_generation_handoff
+      ._tracker._goal_tracking._value._unit, "grams");
+
+    memory = {
+      _stage: "planning",
+    };
+    const goal_decline_result = await analyze_planner_v2_semantic({
+      _starter_id: "list",
+      _message: "no goal",
+      _current_plan: protein_canonical,
+    });
+    const goal_decline_plan = goal_decline_result._intent?._artifact_request as XVibeInitialPlanningOutput;
+    const confirmed_decline = await (module as any)._confirm_project_plan({
+      _params: {
+        _app_id: "planner-v2-confirm-goal-decline",
+        _env: "test",
+        _conversation_id: "planning-chat",
+        _project_plan: goal_decline_plan,
+      },
+    });
+    assert.equal(confirmed_decline._ok, true);
+    const decline_patch = patch_calls[patch_calls.length - 1]._params._patch;
+    assert.equal(
+      decline_patch._planner_v2_generation_handoff._tracker._goal_tracking._status,
+      "declined",
+    );
+
+    memory = {
+      _stage: "planning",
+    };
+    const reading_result = await analyze_planner_v2_semantic({
+      _starter_id: "list",
+      _message: "I want to make a tracker.",
+    });
+    const reading_answer_result = await analyze_planner_v2_semantic({
+      _starter_id: "list",
+      _message: "My reading sessions.",
+      _current_plan: planner_v2_canonical_from_result(reading_result),
+    });
+    const reading_plan =
+      reading_answer_result._intent?._artifact_request as XVibeInitialPlanningOutput;
+    const confirmed_reading = await (module as any)._confirm_project_plan({
+      _params: {
+        _app_id: "planner-v2-confirm-reading",
+        _env: "test",
+        _conversation_id: "planning-chat",
+        _project_plan: reading_plan,
+      },
+    });
+    assert.equal(confirmed_reading._ok, true);
+    const reading_patch = patch_calls[patch_calls.length - 1]._params._patch;
+    assert.equal(
+      reading_patch._planner_v2_generation_handoff._entities[0]._id,
+      "reading_sessions",
+    );
+
+    assert.ok(patch_calls.length >= 4);
+  } finally {
+    (_x as any).execute = original_execute;
+    (_x as any).getModule = original_get_module;
+  }
+}
+
+async function assert_planner_v2_post_build_prompt_routing(): Promise<void> {
+  const confirmed =
+    await confirmed_v2_tracker_memory_for_test({
+      _message: "I want to track generic entries with an amount and time.",
+    });
+  const post_build_memory = {
+    ...JSON.parse(JSON.stringify(confirmed._memory)),
+    _stage: "completed" as const,
+    _materialized_confirmed_plan: {
+      _status: "completed",
+      _verified: {
+        _bindings: true,
+        _operational: true,
+      },
+    },
+  };
+  const prompts = [
+    "delete food entry is not working",
+    "change the title to Protein Log",
+  ];
+
+  for (const prompt of prompts) {
+    const router = new PlannerStrategyRouter({
+      _semantic_generate_json: planner_v2_semantic_fixture_generate_json(),
+    });
+    const direct = await router.analyze({
+      _message: prompt,
+      _runtime_context: {
+        _app_id: "planner-v2-post-build-routing",
+        _env: "test",
+        _stage: "completed",
+        _planner_version: "v2",
+        _project_memory: post_build_memory,
+      },
+    });
+    assert.equal(direct, null);
+    assert.equal(router._diagnostic_reason(), "planner_v2_not_in_planning_stage");
+
+    const downstream_messages: string[] = [];
+    class RuntimeRepairProbeProcessor {
+      async analyze(request: any) {
+        downstream_messages.push(request._message);
+        return {
+          _message_type: "edit",
+          _execution_level: "planning",
+          _should_mutate: false,
+          _confidence: 1,
+          _reason: "runtime_probe_processor_selected",
+          _actions: [],
+        };
+      }
+    }
+    const engine = new XVibeIntentEngine({
+      _planner_v2_generate_json: planner_v2_semantic_fixture_generate_json(),
+    });
+    (engine as any).processors = [
+      new PlannerStrategyRouter({
+        _semantic_generate_json: planner_v2_semantic_fixture_generate_json(),
+      }),
+      new RuntimeRepairProbeProcessor(),
+    ];
+    const routed = await engine.analyze({
+      _message: prompt,
+      _runtime_context: {
+        _app_id: "planner-v2-post-build-routing",
+        _env: "test",
+        _stage: "completed",
+        _planner_version: "v2",
+        _project_memory: post_build_memory,
+      },
+    });
+    assert.equal(routed._ok, true);
+    assert.equal(routed._processor, "RuntimeRepairProbeProcessor");
+    assert.deepEqual(downstream_messages, [prompt]);
+    assert.notEqual(routed._intent?._artifact_type, "project-plan");
+    assert.notEqual(routed._intent?._reason, "planning_already_confirmed");
+  }
+}
+
+async function assert_runtime_debug_repair_processor_contract(): Promise<void> {
+  const app_id = "runtime-debug-repair-test";
+  const env = "test";
+  const work_folder = await mkdtemp(path.join(tmpdir(), "xvibe-runtime-repair-"));
+  const module = new XVibeModule();
+  const original_execute = (_x as any).execute;
+  const original_get_module = (_x as any).getModule;
+  const completed_memory = {
+    _version: 1,
+    _stage: "completed" as const,
+    _vision: "Track food entries.",
+    _goal: "Track food entries.",
+    _summary: "Track food entries.",
+    _current_focus: "Runtime",
+    _completed: [],
+    _parking_lot: [],
+    _decisions: [],
+    _notes: [],
+    _confirmed_planner_version: "v2" as const,
+    _materialized_confirmed_plan: {
+      _status: "completed",
+      _verified: {
+        _bindings: true,
+        _operational: true,
+      },
+    },
+    _updated_at: new Date(0).toISOString(),
+  };
+  const state: {
+    _memory: any;
+    _views: Record<string, any>;
+    _flows: Record<string, any>;
+    _push_count: number;
+  } = {
+    _memory: completed_memory,
+    _views: {},
+    _flows: {},
+    _push_count: 0,
+  };
+
+  const delete_action = (input: {
+    _flow_id?: string;
+    _payload?: any;
+    _text?: string;
+  } = {}) => {
+    const params: Record<string, unknown> = {
+      _flow_id: input._flow_id ?? "delete_food",
+      _object_id: "$event.currentTarget.id",
+    };
+    if (input._payload !== undefined) {
+      params._event_payload = input._payload;
+    }
+    return {
+      _type: "button",
+      _text: input._text ?? "Delete Food Entry",
+      _on: {
+        click: {
+          _module: "flow-client",
+          _op: "trigger",
+          _params: params,
+        },
+      },
+    };
+  };
+
+  const list_view = (action: any = delete_action({ _payload: { _id: "$row._id" } })) => ({
+    _id: "tracker_main",
+    _type: "view",
+    _children: [
+      {
+        _id: "recent-list",
+        _type: "xlist",
+        _data_source: "food:records",
+        _row_key: "_id",
+        _item: {
+          _title: "$row.name",
+          _actions: [action],
+        },
+      },
+    ],
+  });
+
+  const table_view = (action: any) => ({
+    _id: "tracker_main",
+    _type: "view",
+    _children: [
+      {
+        _id: "recent-table",
+        _type: "xtable",
+        _data_source: "food:records",
+        _columns: [
+          { _key: "name", _label: "Name" },
+          {
+            _key: "actions",
+            _type: "actions",
+            _actions: [action],
+          },
+        ],
+      },
+    ],
+  });
+
+  const ambiguous_view = () => ({
+    _id: "tracker_main",
+    _type: "view",
+    _children: [
+      {
+        _id: "recent-list",
+        _type: "xlist",
+        _data_source: "food:records",
+        _item: {
+          _title: "$row.name",
+          _actions: [delete_action({ _payload: { _id: "$row._id" } })],
+        },
+      },
+      {
+        _id: "history-table",
+        _type: "xtable",
+        _data_source: "food:history",
+        _columns: [
+          {
+            _key: "actions",
+            _type: "actions",
+            _actions: [delete_action({ _payload: { _id: "$row._id" } })],
+          },
+        ],
+      },
+    ],
+  });
+
+  const delete_flow = (input: { _include_refresh?: boolean } = {}) => {
+    const steps: any[] = [
+      {
+        _id: "delete-food",
+        _command: {
+          _module: "entity-manager",
+          _op: "delete",
+          _params: {
+            _app_id: app_id,
+            _env: env,
+            _entity: "food",
+            _id: "$event._id",
+          },
+        },
+      },
+    ];
+    if (input._include_refresh !== false) {
+      steps.push(runtime_repair_refresh_step({
+        _app_id: app_id,
+        _env: env,
+        _entity: "food",
+        _data_source: "food:records",
+      }));
+    }
+    return {
+      _id: "delete_food",
+      _type: "flow",
+      _title: "Delete Food Entry",
+      _steps: steps,
+    };
+  };
+
+  const install_state = (input: {
+    _view: any;
+    _flows: Record<string, any>;
+    _stage?: string;
+  }) => {
+    state._memory = {
+      ...completed_memory,
+      _stage: input._stage ?? "completed",
+    };
+    state._views = {
+      tracker_main: clone_test_json(input._view),
+    };
+    state._flows = Object.fromEntries(
+      Object.entries(input._flows).map(([flow_id, flow]) => [flow_id, clone_test_json(flow)]),
+    );
+    state._push_count = 0;
+  };
+
+  const analyze = async (
+    message: string,
+    stage: "planning" | "building" | "completed" | "review" = "completed",
+  ) =>
+    new XVibeIntentEngine({
+      _semantic_generate_json: async () => {
+        throw new Error("Runtime debug repair should not fall through to semantic intent");
+      },
+      _planner_v2_generate_json: planner_v2_semantic_fixture_generate_json(),
+    }).analyze({
+      _message: message,
+      _runtime_context: {
+        _app_id: app_id,
+        _env: env,
+        _stage: stage,
+        _planner_version: "v2",
+        _active_view_id: "tracker_main",
+        _project_memory: {
+          ...state._memory,
+          _stage: stage,
+        },
+      },
+    });
+
+  const repair_from = (result: Awaited<ReturnType<typeof analyze>>) =>
+    result._intent?._artifact_request as XVibeRuntimeRepairArtifact;
+
+  try {
+    (_x as any).getModule = (name: string) => {
+      if (name === "server-xvm") return { _work_folder: work_folder };
+      return typeof original_get_module === "function"
+        ? original_get_module.call(_x, name)
+        : undefined;
+    };
+    (_x as any).execute = async (cmd: any) => {
+      if (cmd?._module !== "server-xvm") {
+        throw new Error(`Unexpected command ${cmd?._module}.${cmd?._op}`);
+      }
+      if (cmd._op === "get-project-memory") {
+        return { _ok: true, _result: { _memory: clone_test_json(state._memory) } };
+      }
+      if (cmd._op === "get_view") {
+        const view = state._views[cmd?._params?._view_id];
+        return view
+          ? { _ok: true, _result: { _view: clone_test_json(view) } }
+          : { _ok: false, _error: { _code: "not_found" } };
+      }
+      if (cmd._op === "list_views") {
+        return {
+          _ok: true,
+          _result: {
+            _views: Object.keys(state._views).map((_id) => ({ _id })),
+          },
+        };
+      }
+      if (cmd._op === "push_update") {
+        const view = cmd?._params?._view;
+        if (!view?._id) throw new Error("push_update missing view id");
+        state._views[view._id] = clone_test_json(view);
+        state._push_count += 1;
+        return { _ok: true, _result: { _version: state._push_count } };
+      }
+      if (cmd._op === "get_flow") {
+        const flow = state._flows[cmd?._params?._flow_id];
+        return flow
+          ? { _ok: true, _result: { _flow: clone_test_json(flow) } }
+          : { _ok: false, _error: { _code: "not_found" } };
+      }
+      if (cmd._op === "list_flows") {
+        return {
+          _ok: true,
+          _result: {
+            _flows: Object.values(state._flows).map((flow) => ({
+              _id: flow._id,
+              _title: flow._title,
+            })),
+          },
+        };
+      }
+      if (cmd._op === "set_flow") {
+        const flow = cmd?._params?._flow;
+        if (!flow?._id) throw new Error("set_flow missing flow id");
+        state._flows[flow._id] = clone_test_json(flow);
+        return { _ok: true, _result: { _flow: clone_test_json(flow) } };
+      }
+      if (cmd._op === "get_app") {
+        return {
+          _ok: true,
+          _result: {
+            _view_ids: Object.keys(state._views),
+            _flow_ids: Object.keys(state._flows),
+            _entity_ids: ["food"],
+          },
+        };
+      }
+      if (cmd._op === "list_entities") {
+        return { _ok: true, _result: { _entities: [{ _id: "food" }] } };
+      }
+      throw new Error(`Unexpected command ${cmd?._module}.${cmd?._op}`);
+    };
+
+    install_state({
+      _view: list_view(),
+      _flows: { delete_food: delete_flow() },
+    });
+    const healthy = await analyze("delete food entry is not working");
+    assert.equal(healthy._ok, true);
+    assert.equal(healthy._processor, "RuntimeDebugRepairProcessor");
+    assert.equal(healthy._intent?._artifact_type, "runtime-repair");
+    assert.equal(healthy._intent?._should_mutate, false);
+    assert.equal(healthy._intent?._actions[0]?._action_type, "inspect-runtime");
+    const healthy_repair = repair_from(healthy);
+    assert.equal(healthy_repair._status, "inspected");
+    assert.equal(healthy_repair._diagnosis._code, "no_static_contract_defect");
+    assert.equal(healthy_repair._diagnosis._message, "No static action/flow contract defect found.");
+    assert.equal(healthy_repair._requires_approval, false);
+    assert.deepEqual(healthy_repair._changes, []);
+
+    install_state({
+      _view: list_view(delete_action({
+        _flow_id: "delete_food_missing",
+        _payload: { _id: "$row._id" },
+      })),
+      _flows: { delete_food: delete_flow() },
+    });
+    const wrong_flow = await analyze("delete food entry is not working");
+    assert.equal(wrong_flow._ok, true);
+    assert.equal(wrong_flow._processor, "RuntimeDebugRepairProcessor");
+    const wrong_flow_repair = repair_from(wrong_flow);
+    assert.equal(wrong_flow_repair._status, "proposed");
+    assert.equal(wrong_flow_repair._requires_approval, true);
+    assert.equal(wrong_flow_repair._changes.length, 1);
+    assert.equal(wrong_flow_repair._changes[0]._change_type, "view-set-property");
+    assert.equal((wrong_flow_repair._changes[0] as any)._operation._params._property_path, "_item._actions[0]._on.click._params._flow_id");
+    assert.equal((wrong_flow_repair._changes[0] as any)._operation._params._property_value, "delete_food");
+    assert.equal(wrong_flow._intent?._actions[0]?._requires_approval, true);
+    assert.equal(wrong_flow._intent?._actions[0]?._execution_payload?._op, "apply-runtime-repair");
+    const wrong_flow_apply = await (module as any)._apply_runtime_repair({
+      _params: wrong_flow._intent?._actions[0]?._execution_payload?._params,
+    });
+    assert.equal(wrong_flow_apply._ok, true);
+    assert.equal(state._views.tracker_main._children[0]._item._actions[0]._on.click._params._flow_id, "delete_food");
+
+    install_state({
+      _view: list_view(delete_action({ _payload: {} })),
+      _flows: { delete_food: delete_flow() },
+    });
+    const missing_payload = await analyze("delete food entry is not working");
+    assert.equal(missing_payload._ok, true);
+    const missing_payload_repair = repair_from(missing_payload);
+    assert.equal(missing_payload_repair._status, "proposed");
+    assert.equal(missing_payload_repair._changes.length, 1);
+    assert.equal((missing_payload_repair._changes[0] as any)._operation._params._property_path, "_item._actions[0]._on.click._params._event_payload");
+    assert.deepEqual((missing_payload_repair._changes[0] as any)._operation._params._property_value, { _id: "$row._id" });
+    const missing_payload_apply = await (module as any)._apply_runtime_repair({
+      _params: missing_payload._intent?._actions[0]?._execution_payload?._params,
+    });
+    assert.equal(missing_payload_apply._ok, true);
+    assert.equal(
+      state._views.tracker_main._children[0]._item._actions[0]._on.click._params._event_payload._id,
+      "$row._id",
+    );
+
+    install_state({
+      _view: list_view(),
+      _flows: { delete_food: delete_flow({ _include_refresh: false }) },
+    });
+    const missing_refresh = await analyze("delete food entry is not working");
+    assert.equal(missing_refresh._ok, true);
+    const missing_refresh_repair = repair_from(missing_refresh);
+    assert.equal(missing_refresh_repair._status, "proposed");
+    assert.equal(missing_refresh_repair._changes.length, 1);
+    assert.equal(missing_refresh_repair._changes[0]._change_type, "flow-add-refresh-step");
+    const missing_refresh_apply = await (module as any)._apply_runtime_repair({
+      _params: missing_refresh._intent?._actions[0]?._execution_payload?._params,
+    });
+    assert.equal(missing_refresh_apply._ok, true);
+    assert.equal(
+      state._flows.delete_food._steps.some((step: any) =>
+        step?._command?._op === "find" &&
+        step?._command?._params?._entity === "food" &&
+        step?._output?._to?._key === "food:records"
+      ),
+      true,
+    );
+
+    install_state({
+      _view: ambiguous_view(),
+      _flows: { delete_food: delete_flow() },
+    });
+    const ambiguous = await analyze("delete food entry is not working");
+    assert.equal(ambiguous._ok, true);
+    assert.equal(ambiguous._processor, "RuntimeDebugRepairProcessor");
+    const ambiguous_repair = repair_from(ambiguous);
+    assert.equal(ambiguous_repair._status, "needs-selection");
+    assert.equal(ambiguous_repair._diagnosis._code, "ambiguous_target");
+    assert.equal(ambiguous._intent?._should_mutate, false);
+    assert.equal(ambiguous._intent?._actions[0]?._action_type, "ask-user");
+
+    install_state({
+      _view: table_view(delete_action({ _payload: {} })),
+      _flows: { delete_food: delete_flow() },
+    });
+    const table_action = await analyze("delete food entry is not working");
+    assert.equal(table_action._ok, true);
+    const table_action_repair = repair_from(table_action);
+    assert.equal(table_action_repair._status, "proposed");
+    assert.equal((table_action_repair._changes[0] as any)._operation._params._target_id, "recent-table");
+    assert.equal((table_action_repair._changes[0] as any)._operation._params._property_path, "_columns[1]._actions[0]._on.click._params._event_payload");
+
+    const runtime_probe_result = await new XVibeIntentEngine({
+      _semantic_generate_json: async () => ({
+        _message_type: "edit",
+        _execution_level: "planning",
+        _should_mutate: false,
+        _confidence: 0.9,
+        _reason: "semantic_probe",
+        _actions: [],
+      }),
+      _planner_v2_generate_json: planner_v2_semantic_fixture_generate_json(),
+    }).analyze({
+      _message: "change the title to Protein Log",
+      _runtime_context: {
+        _app_id: app_id,
+        _env: env,
+        _stage: "completed",
+        _planner_version: "v2",
+        _active_view_id: "tracker_main",
+        _project_memory: completed_memory,
+      },
+    });
+    assert.equal(runtime_probe_result._ok, true);
+    assert.notEqual(runtime_probe_result._processor, "RuntimeDebugRepairProcessor");
+    assert.notEqual(runtime_probe_result._intent?._artifact_type, "runtime-repair");
+    assert.notEqual(runtime_probe_result._intent?._artifact_type, "project-plan");
+
+    install_state({
+      _view: list_view(),
+      _flows: { delete_food: delete_flow() },
+      _stage: "planning",
+    });
+    const planning_debug = await new XVibeIntentEngine({
+      _planner_v2_generate_json: planner_v2_semantic_fixture_generate_json(),
+    }).analyze({
+      _message: "delete food entry is not working",
+      _runtime_context: {
+        _app_id: app_id,
+        _env: env,
+        _stage: "planning",
+        _planner_version: "v2",
+        _active_view_id: "tracker_main",
+        _project_memory: {
+          ...state._memory,
+          _stage: "planning",
+        },
+      },
+    });
+    assert.equal(planning_debug._ok, true);
+    assert.notEqual(planning_debug._processor, "RuntimeDebugRepairProcessor");
+  } finally {
+    (_x as any).execute = original_execute;
+    (_x as any).getModule = original_get_module;
+    await rm(work_folder, { recursive: true, force: true });
+  }
+}
+
+async function confirmed_v2_tracker_memory_for_test(input: {
+  _message: string;
+  _goal_answer?: string;
+}): Promise<{
+  _memory: any;
+  _confirmed_plan: XVibePlannerV2CanonicalApplicationPlan;
+}> {
+  const initial = await analyze_planner_v2_semantic({
+    _starter_id: "list",
+    _starter_title: "List / Tracker",
+    _message: input._message,
+  });
+  let project_plan =
+    initial._intent?._artifact_request as XVibeInitialPlanningOutput;
+  let canonical = planner_v2_canonical_from_result(initial);
+  if (input._goal_answer) {
+    const answered = await analyze_planner_v2_semantic({
+      _starter_id: "list",
+      _starter_title: "List / Tracker",
+      _message: input._goal_answer,
+      _current_plan: canonical,
+    });
+    project_plan =
+      answered._intent?._artifact_request as XVibeInitialPlanningOutput;
+    canonical = planner_v2_canonical_from_result(answered);
+  }
+  const confirmed_snapshot =
+    create_xvibe_planner_v2_confirmed_application_plan_snapshot(project_plan);
+  assert.equal(
+    confirmed_snapshot._ok,
+    true,
+    confirmed_snapshot._ok ? "" : confirmed_snapshot._errors.join(","),
+  );
+  if (!confirmed_snapshot._ok) {
+    throw new Error("Planner V2 confirmation snapshot missing");
+  }
+  const confirmed_plan = confirmed_snapshot._plan;
+  const handoff =
+    normalize_xvibe_confirmed_v2_plan_for_generation(confirmed_plan);
+  assert.equal(
+    handoff._ok,
+    true,
+    handoff._ok ? "" : handoff._errors.join(","),
+  );
+  if (!handoff._ok) throw new Error("Planner V2 generation handoff missing");
+  return {
+    _confirmed_plan: confirmed_plan,
+    _memory: {
+      _version: 1,
+      _stage: "building",
+      _confirmed_planner_version: "v2",
+      _confirmed_application_plan_v2: confirmed_plan,
+      _planner_v2_generation_handoff: handoff._handoff,
+      _updated_at: new Date(0).toISOString(),
+    },
+  };
+}
+
+async function generate_app_from_confirmed_v2_tracker(input: {
+  _memory: any;
+  _app_id: string;
+  _prompt?: string;
+}): Promise<XVibeGeneratedShoppingAcceptance> {
+  const module = new XVibeModule();
+  const entities: Record<string, any> = {};
+  const views: Record<string, any> = {};
+  const flows: Record<string, any> = {};
+  let entry_view_id = "main";
+  const generated_view_operations: string[] = [];
+  const module_specs: Record<string, any> = {};
+  const module_creator_ops: string[] = [];
+  const xai_prompts: string[] = [];
+  const commands: string[] = [];
+  const original_execute = (_x as any).execute;
+  const original_get_module = (_x as any).getModule;
+  const original_get_skills = (_x as any).getSkills;
+
+  try {
+    (_x as any).getModule = (name: string) => {
+      if (name === "server-xvm") {
+        return {
+          _work_folder: "/tmp/xvibe-planner-v2-generation",
+          _set_flow: async () => undefined,
+          _set_entity: async () => undefined,
+        };
+      }
+      if (name === "entity-manager") return {};
+      if (name === "entity-client") return {};
+      if (name === "xd") return {};
+      if (name === "xvm") return {};
+      return typeof original_get_module === "function"
+        ? original_get_module.call(_x, name)
+        : undefined;
+    };
+    (_x as any).getSkills = () => xvibe_acceptance_runtime_skills();
+    (_x as any).execute = async (cmd: any) => {
+      commands.push(`${cmd?._module}.${cmd?._op}`);
+      if (cmd?._module === "xai" && cmd?._op === "generate") {
+        xai_prompts.push(String(cmd?._params?._prompt ?? ""));
+        throw new Error("Planner V2 generation must not call XAI.");
+      }
+      if (cmd?._module === "module-creator") {
+        module_creator_ops.push(cmd._op);
+        throw new Error("Planner V2 tracker generation must not create modules.");
+      }
+      if (cmd?._module !== "server-xvm") {
+        throw new Error(`Unexpected command ${cmd?._module}.${cmd?._op}`);
+      }
+      if (cmd._op === "get-project-memory") {
+        return {
+          _ok: true,
+          _result: {
+            _memory: JSON.parse(JSON.stringify(input._memory)),
+          },
+        };
+      }
+      if (cmd._op === "create_app" || cmd._op === "set_active_app") {
+        return { _ok: true, _result: { _created: true } };
+      }
+      if (cmd._op === "get_app") {
+        return {
+          _ok: true,
+          _result: {
+            _view_ids: Object.keys(views),
+            _flow_ids: Object.keys(flows),
+            _entity_ids: Object.keys(entities),
+            _meta: {
+              _entry_view_id: entry_view_id,
+            },
+            _config: {
+              _start: {
+                _view_id: entry_view_id,
+              },
+            },
+          },
+        };
+      }
+      if (cmd._op === "get_view") {
+        const view_id = cmd._params?._view_id;
+        return views[view_id]
+          ? { _ok: true, _result: { _view: views[view_id] } }
+          : { _ok: false, _result: { _code: "E_XVM_VIEW_NOT_FOUND" } };
+      }
+      if (cmd._op === "set_entity") {
+        const entity = cmd._params?._entity;
+        if (typeof entity?._id === "string") entities[entity._id] = entity;
+        return { _ok: true, _result: { _version: 1, _entity: entity } };
+      }
+      if (cmd._op === "set_flow") {
+        const flow = cmd._params?._flow;
+        if (typeof flow?._id === "string") flows[flow._id] = flow;
+        return { _ok: true, _result: { _version: 1, _flow: flow } };
+      }
+      if (cmd._op === "push_update") {
+        const view = cmd._params?._view;
+        if (typeof view?._id === "string") views[view._id] = view;
+        return { _ok: true, _result: { _version: 1, _view: view } };
+      }
+      if (cmd._op === "apply_generated_operation") {
+        const operation = cmd._params?._operation;
+        const view = operation?._artifact?._view;
+        if (operation?._type !== "xvibe-generated-operation") {
+          return { _ok: false, _result: { _code: "E_TEST_INVALID_GENERATED_OPERATION" } };
+        }
+        if (typeof view?._id !== "string") {
+          return { _ok: false, _result: { _code: "E_TEST_MISSING_VIEW_ID" } };
+        }
+        const duplicate = first_duplicate_xui_object_id(view, view._id);
+        if (duplicate) {
+          return {
+            _ok: false,
+            _error: {
+              _code: "E_XVM_DUPLICATE_OBJECT_ID",
+              _message: "View contains duplicate object _id values",
+              _meta: duplicate,
+            },
+          };
+        }
+        views[view._id] = view;
+        generated_view_operations.push(operation._id);
+        if (operation._set_default_view === true || cmd._params?._set_default_view === true) {
+          entry_view_id = view._id;
+        }
+        return {
+          _ok: true,
+          _result: {
+            _operation_id: operation._id,
+            _view_id: view._id,
+            _changed: true,
+            _refresh: {
+              _default_view_id: entry_view_id,
+            },
+          },
+        };
+      }
+      throw new Error(`Unexpected server-xvm op ${cmd._op}`);
+    };
+    (module as any).planner.plan_app = () => {
+      throw new Error("V1 planner must not run for confirmed V2 generation.");
+    };
+
+    await (module as any)._sync_skills({
+      _params: {
+        _app_id: input._app_id,
+        _env: "default",
+        _mode: "runtime",
+        _skills: xvibe_acceptance_runtime_skills(),
+      },
+    });
+    const result = await (module as any)._generate_app({
+      _params: {
+        _app_id: input._app_id,
+        _env: "default",
+        _prompt: input._prompt ?? "Build a calorie tracker instead.",
+        _generation_id: `${input._app_id}-generation`,
+      },
+    });
+    assert.equal(result._ok, true, JSON.stringify(result));
+    return {
+      _result: result,
+      _entities: entities,
+      _views: views,
+      _flows: flows,
+      _entry_view_id: entry_view_id,
+      _generated_view_operations: generated_view_operations,
+      _module_specs: module_specs,
+      _module_creator_ops: module_creator_ops,
+      _xai_prompts: xai_prompts,
+      _commands: commands,
+    };
+  } finally {
+    (_x as any).execute = original_execute;
+    (_x as any).getModule = original_get_module;
+    (_x as any).getSkills = original_get_skills;
+  }
+}
+
+function assert_planner_v2_generated_no_model_or_v1(generated: XVibeGeneratedShoppingAcceptance): void {
+  assert.equal(generated._xai_prompts.length, 0);
+  assert.equal(generated._module_creator_ops.length, 0);
+  assert.equal(generated._commands.includes("xai.generate"), false);
+}
+
+function assert_planner_v2_tracker_runtime_payload(input: {
+  generated: XVibeGeneratedShoppingAcceptance;
+  entity_id: string;
+  expect_metric: boolean;
+}): void {
+  assert.equal(input.generated._entry_view_id, "tracker_main");
+  const generated_operations = input.generated._generated_view_operations ?? [];
+  assert.equal(
+    generated_operations.some((operation_id) =>
+      operation_id.startsWith("planner-v2-tracker_main-view-")
+    ),
+    true,
+  );
+  assert.equal(
+    generated_operations.some((operation_id) =>
+      operation_id.startsWith("planner-v2-tracker_history-view-")
+    ),
+    true,
+  );
+  assert_tracker_view_runtime_type_contract(input.generated._views.tracker_main);
+  assert_tracker_view_runtime_type_contract(input.generated._views.tracker_history);
+  assert_unique_xui_object_ids(input.generated._views.tracker_main);
+  assert_unique_xui_object_ids(input.generated._views.tracker_history);
+  const main_page = find_json_object_by_id(input.generated._views.tracker_main, "tracker_main-page");
+  assert.deepEqual(
+    (main_page?._children ?? []).map((child: any) => child?._id),
+    [
+      "tracker_main-header",
+      "tracker_main-summary",
+      "tracker_main-recent",
+      "tracker_main-log",
+      "tracker_main-history-link",
+    ],
+  );
+  assert.equal(
+    find_json_object_by_id(input.generated._views.tracker_main, "tracker_main-recent-list")?._data_source,
+    `${input.entity_id}:records`,
+  );
+  assert.equal(
+    find_json_object_by_id(input.generated._views.tracker_history, "tracker_history-table")?._data_source,
+    `${input.entity_id}:records`,
+  );
+  assert.equal(
+    find_json_object_by_id(input.generated._views.tracker_main, "tracker_main-history-preview")?._rows,
+    `${input.entity_id}:records`,
+  );
+  const history_table =
+    find_json_object_by_id(input.generated._views.tracker_history, "tracker_history-table");
+  const history_action_column = xui_table_action_column(history_table);
+  assert.equal(history_table?._rows, `${input.entity_id}:records`);
+  assert.equal(history_table?._row_key, "_id");
+  assert.equal(history_table?._row_actions, undefined);
+  assert.equal(history_action_column?._key, "actions");
+  for (const action of history_action_column?._actions ?? []) {
+    assert.equal(action?._id, undefined);
+    assert.equal(action?._flow, undefined);
+    assert.equal(action?._density, "compact");
+    assert.equal(["subtle", "danger"].includes(action?._variant), true);
+    assert.equal(action?._on?.click?._module, "flow-client");
+    assert.equal(action?._on?.click?._op, "trigger");
+    assert.equal(action?._on?.click?._params?._event_payload?._id, "$row._id");
+    assert.equal(action?._on?.click?._params?._object_id, "$event.currentTarget.id");
+  }
+  assert.equal(
+    history_action_column?._actions?.some((action: any) =>
+      action?._on?.click?._params?._flow_id === `edit_${input.entity_id}`
+    ),
+    true,
+  );
+  assert.equal(
+    history_action_column?._actions?.some((action: any) =>
+      action?._on?.click?._params?._flow_id === `delete_${input.entity_id}`
+    ),
+    true,
+  );
+  assert.equal(
+    find_json_object(input.generated._views.tracker_main, (item: any) =>
+      item?._key === "_actions"
+    ),
+    null,
+  );
+  const visible_text = collect_xui_visible_text_values(input.generated._views.tracker_main);
+  for (const raw_label of ["protein_grams", "protein_amount_grams", "distance_kilometers", "occurred_at", "_actions"]) {
+    assert.equal(
+      visible_text.includes(raw_label),
+      false,
+      `Planner V2 tracker emitted raw visible label '${raw_label}'`,
+    );
+  }
+  assert.equal(
+    collect_xui_type_values(input.generated._views.tracker_main).includes("number"),
+    false,
+  );
+  assert.equal(
+    collect_xui_type_values(input.generated._views.tracker_main).includes("datetime-local"),
+    false,
+  );
+  assert.equal(
+    Boolean(find_json_object_by_id(input.generated._views.tracker_main, "tracker_main-current-total")),
+    input.expect_metric,
+  );
+  const current_total =
+    find_json_object_by_id(input.generated._views.tracker_main, "tracker_main-current-total");
+  if (input.expect_metric) {
+    assert.equal(current_total?._type, "xstats");
+    assert.equal(current_total?._data_source, `${input.entity_id}:records`);
+    assert.equal(current_total?._items?.[0]?._aggregate, "sum");
+    assert.equal(typeof current_total?._items?.[0]?._field, "string");
+    assert.equal(typeof current_total?._items?.[0]?._title, "string");
+    assert.equal(current_total?._variant, "plain");
+    assert.equal(current_total?._density, "compact");
+    assert.equal(JSON.stringify(input.generated._views.tracker_main).includes("{sum_"), false);
+  } else {
+    assert.equal(current_total, null);
+    assert.equal(
+      find_json_object_by_id(input.generated._views.tracker_main, "tracker_main-activity-summary")?._type,
+      "xstats",
+    );
+  }
+  const recent_list =
+    find_json_object_by_id(input.generated._views.tracker_main, "tracker_main-recent-list");
+  assert.equal(recent_list?._type, "xlist");
+  assert.equal(recent_list?._items, `${input.entity_id}:records`);
+  if (input.expect_metric) {
+    assert.notEqual(recent_list?._item?._title?._field, current_total?._items?.[0]?._field);
+    assert.equal(recent_list?._item?._trailing?._field, current_total?._items?.[0]?._field);
+  }
+  const row_actions = Array.isArray(recent_list?._item?._actions)
+    ? recent_list._item._actions
+    : [];
+  for (const action of row_actions) {
+    assert.equal(action?._id, undefined);
+    assert.equal(action?._flow, undefined);
+    assert.equal(action?._density, "compact");
+    assert.equal(["subtle", "danger"].includes(action?._variant), true);
+    assert.equal(action?._on?.click?._module, "flow-client");
+    assert.equal(action?._on?.click?._op, "trigger");
+    assert.equal(action?._on?.click?._params?._event_payload?._id, "$row._id");
+    assert.equal(action?._on?.click?._params?._object_id, "$event.currentTarget.id");
+  }
+  for (const flow of Object.values(input.generated._flows)) {
+    if (!["create_record", "update_record", "delete_record"].includes((flow as any)?._flow_kind)) continue;
+    const refresh_step = (flow as any)._steps?.find((step: any) =>
+      step?._id === `refresh-${input.entity_id}-records`
+    );
+    assert.equal(refresh_step?._command?._module, "entity-manager");
+    assert.equal(refresh_step?._command?._op, "find");
+    assert.equal(refresh_step?._output?._to?._key, `${input.entity_id}:records`);
+  }
+}
+
+async function assert_planner_v2_tracker_generation_execution(): Promise<void> {
+  const protein =
+    await confirmed_v2_tracker_memory_for_test({
+      _message: "I want to track how many grams of protein I eat every day.",
+    });
+  const protein_generated =
+    await generate_app_from_confirmed_v2_tracker({
+      _memory: protein._memory,
+      _app_id: "planner-v2-generate-protein",
+  });
+  const protein_entity_id =
+    protein._confirmed_plan._compiled_application._entities[0]._id;
+  assert_planner_v2_generated_no_model_or_v1(protein_generated);
+  assert_planner_v2_tracker_runtime_payload({
+    generated: protein_generated,
+    entity_id: protein_entity_id,
+    expect_metric: true,
+  });
+  await assert_tracker_views_xui_runtime_creatable(protein_generated._views);
+  assert.ok(protein_generated._entities[protein_entity_id]);
+  assert.ok(protein_generated._entities[protein_entity_id]._schema.protein_grams);
+  assert.ok(protein_generated._entities[protein_entity_id]._schema.occurred_at);
+  assert.equal(protein_generated._views.tracker_main._title, "Protein Tracker");
+  assert.equal(protein_generated._views.tracker_history._title, "Protein Tracker History");
+  assert.equal(
+    find_json_object_by_id(protein_generated._views.tracker_main, "tracker_main-header")?._subtitle,
+    "Today",
+  );
+  assert.equal(
+    find_json_object_by_id(protein_generated._views.tracker_main, "tracker_main-summary")?._title,
+    undefined,
+  );
+  assert.equal(
+    find_json_object_by_id(protein_generated._views.tracker_main, `tracker-field-${protein_entity_id}-protein_grams`)?._control?._type,
+    "input",
+  );
+  assert.equal(
+    find_json_object_by_id(protein_generated._views.tracker_main, `tracker-field-${protein_entity_id}-protein_grams`)?._label,
+    "Protein",
+  );
+  assert.equal(
+    find_json_object_by_id(protein_generated._views.tracker_main, `tracker-field-${protein_entity_id}-protein_grams`)?._hint,
+    "g",
+  );
+  assert.equal(
+    find_json_object_by_id(protein_generated._views.tracker_main, `tracker-field-${protein_entity_id}-protein_grams`)?._control?._input_type,
+    "number",
+  );
+  assert.equal(
+    find_json_object_by_id(protein_generated._views.tracker_main, `tracker-field-${protein_entity_id}-occurred_at`)?._control?._type,
+    "input",
+  );
+  assert.equal(
+    find_json_object_by_id(protein_generated._views.tracker_main, `tracker-field-${protein_entity_id}-occurred_at`)?._control?._input_type,
+    "datetime-local",
+  );
+  assert.equal(
+    find_json_object_by_id(protein_generated._views.tracker_main, `tracker-field-${protein_entity_id}-occurred_at`)?._label,
+    "Time",
+  );
+  assert.ok(protein_generated._flows[`add_${protein_entity_id}`]);
+  assert.ok(protein_generated._flows[`edit_${protein_entity_id}`]);
+  assert.ok(protein_generated._flows[`delete_${protein_entity_id}`]);
+  assert.ok(protein_generated._views.tracker_main);
+  assert.ok(protein_generated._views.tracker_history);
+  assert.equal(
+    find_json_object_by_id(protein_generated._views.tracker_main, "tracker_main-current-total")?._type,
+    "xstats",
+  );
+  assert.equal(
+    find_json_object_by_id(protein_generated._views.tracker_main, "tracker_main-current-total")?._items?.[0]?._title,
+    "Protein today",
+  );
+  assert.equal(
+    find_json_object_by_id(protein_generated._views.tracker_main, "tracker_main-current-total")?._items?.[0]?._value_suffix,
+    "g",
+  );
+  assert.equal(
+    find_json_object_by_id(protein_generated._views.tracker_main, "tracker_main-recent-list")?._type,
+    "xlist",
+  );
+  assert.ok(find_json_object_by_id(protein_generated._views.tracker_history, "tracker_history-table"));
+  assert.equal(protein_generated._views.tracker_main._tracker._goal_tracking._enabled, false);
+  const protein_text = stringify_artifacts(protein_generated);
+  assert.ok(protein_text.includes("protein"));
+  assert.ok(protein_text.includes("grams"));
+  assert.equal(protein_text.includes("calorie"), false);
+
+  const goal_omitted_view = protein_generated._views.tracker_main;
+  assert.equal(find_json_object_by_id(goal_omitted_view, "tracker_main-goal"), undefined);
+  assert.equal(JSON.stringify(goal_omitted_view).includes("150"), false);
+
+  const pc7 =
+    await confirmed_v2_tracker_memory_for_test({
+      _message:
+        "I want to track how many grams of protein I eat each day. For each entry, I want to record what I ate, how many grams of protein it had, and when I ate it.",
+    });
+  const pc7_generated =
+    await generate_app_from_confirmed_v2_tracker({
+      _memory: pc7._memory,
+      _app_id: "planner-v2-generate-pc7-protein",
+  });
+  const pc7_entity_id =
+    pc7._confirmed_plan._compiled_application._entities[0]._id;
+  assert.equal(pc7_entity_id, "food");
+  assert_planner_v2_generated_no_model_or_v1(pc7_generated);
+  assert_planner_v2_tracker_runtime_payload({
+    generated: pc7_generated,
+    entity_id: pc7_entity_id,
+    expect_metric: true,
+  });
+  await assert_tracker_views_xui_runtime_creatable(pc7_generated._views);
+  assert.equal(pc7_generated._views.tracker_main._title, "Protein Tracker");
+  assert.equal(
+    find_json_object_by_id(pc7_generated._views.tracker_main, "tracker_main-header")?._subtitle,
+    "Today",
+  );
+  assert.ok(pc7_generated._entities[pc7_entity_id]._schema.protein_grams);
+  assert.equal(
+    pc7_generated._entities[pc7_entity_id]._schema.total_daily_protein_grams,
+    undefined,
+  );
+  assert.equal(
+    find_json_object_by_id(pc7_generated._views.tracker_main, `tracker-field-${pc7_entity_id}-total_daily_protein_grams`),
+    null,
+  );
+  assert.equal(
+    find_json_object_by_id(pc7_generated._views.tracker_main, `tracker-field-${pc7_entity_id}-protein_grams`)?._control?._input_type,
+    "number",
+  );
+  assert.equal(
+    find_json_object_by_id(pc7_generated._views.tracker_main, `tracker-field-${pc7_entity_id}-description`)?._label,
+    "Food",
+  );
+  assert.equal(
+    find_json_object_by_id(pc7_generated._views.tracker_main, `tracker-field-${pc7_entity_id}-occurred_at`)?._label,
+    "Time",
+  );
+  const pc7_total =
+    find_json_object_by_id(pc7_generated._views.tracker_main, "tracker_main-current-total");
+  assert.equal(pc7_total?._items?.[0]?._field, "protein_grams");
+  assert.equal(pc7_total?._items?.[0]?._title, "Protein today");
+  assert.equal(pc7_total?._items?.[0]?._aggregate, "sum");
+
+  const distance =
+    await confirmed_v2_tracker_memory_for_test({
+      _message: "I want to track how many kilometers I run each day.",
+    });
+  const distance_generated =
+    await generate_app_from_confirmed_v2_tracker({
+      _memory: distance._memory,
+      _app_id: "planner-v2-generate-distance",
+    });
+  const distance_entity_id =
+    distance._confirmed_plan._compiled_application._entities[0]._id;
+  assert_planner_v2_generated_no_model_or_v1(distance_generated);
+  assert_planner_v2_tracker_runtime_payload({
+    generated: distance_generated,
+    entity_id: distance_entity_id,
+    expect_metric: true,
+  });
+  assert.equal(distance_generated._views.tracker_main._title, "Running Tracker");
+  const distance_total =
+    find_json_object_by_id(distance_generated._views.tracker_main, "tracker_main-current-total");
+  assert.equal(distance_total?._items?.[0]?._field, "distance_kilometers");
+  assert.equal(distance_total?._items?.[0]?._title, "Distance today");
+  assert.equal(distance_total?._items?.[0]?._value_suffix, "km");
+  const distance_list =
+    find_json_object_by_id(distance_generated._views.tracker_main, "tracker_main-recent-list");
+  assert.equal(distance_list?._item?._trailing?._suffix, " km");
+  const distance_text = stringify_artifacts(distance_generated);
+  assert.ok(distance_text.includes("kilometers"));
+  assert.equal(distance_text.includes("protein"), false);
+
+  const protein_goal =
+    await confirmed_v2_tracker_memory_for_test({
+      _message: "I want to track how many grams of protein I eat every day.",
+      _goal_answer: "150 grams",
+    });
+  const protein_goal_generated =
+    await generate_app_from_confirmed_v2_tracker({
+      _memory: protein_goal._memory,
+      _app_id: "planner-v2-generate-protein-goal",
+  });
+  assert_planner_v2_generated_no_model_or_v1(protein_goal_generated);
+  const protein_goal_entity_id =
+    protein_goal._confirmed_plan._compiled_application._entities[0]._id;
+  assert_planner_v2_tracker_runtime_payload({
+    generated: protein_goal_generated,
+    entity_id: protein_goal_entity_id,
+    expect_metric: true,
+  });
+  assert.equal(
+    protein_goal_generated._views.tracker_main._tracker._goal_tracking._value._amount,
+    150,
+  );
+  assert.equal(
+    protein_goal_generated._views.tracker_main._tracker._goal_tracking._value._unit,
+    "grams",
+  );
+  assert.ok(find_json_object_by_id(protein_goal_generated._views.tracker_main, "tracker_main-goal"));
+
+  const bonsai =
+    await confirmed_v2_tracker_memory_for_test({
+      _message: "I want to track when I water and prune my bonsai trees.",
+    });
+  const bonsai_generated =
+    await generate_app_from_confirmed_v2_tracker({
+      _memory: bonsai._memory,
+      _app_id: "planner-v2-generate-bonsai",
+      _prompt: "Build a protein tracker instead.",
+  });
+  assert_planner_v2_generated_no_model_or_v1(bonsai_generated);
+  assert_planner_v2_tracker_runtime_payload({
+    generated: bonsai_generated,
+    entity_id: "care_event",
+    expect_metric: false,
+  });
+  await assert_tracker_views_xui_runtime_creatable(bonsai_generated._views);
+  assert.ok(bonsai_generated._entities.care_event);
+  assert.ok(bonsai_generated._entities.care_event._schema.bonsai_tree);
+  assert.ok(bonsai_generated._entities.care_event._schema.action_type);
+  assert.ok(bonsai_generated._flows.water_tree);
+  assert.ok(bonsai_generated._flows.prune_tree);
+  assert.equal(
+    bonsai_generated._flows.water_tree._steps[0]._command._op,
+    "add",
+  );
+  assert.equal(find_json_object_by_id(bonsai_generated._views.tracker_main, "tracker_main-current-total"), undefined);
+  const bonsai_text = stringify_artifacts(bonsai_generated);
+  assert.ok(bonsai_text.includes("bonsai"));
+  assert.equal(bonsai_text.includes("calorie"), false);
+  assert.equal(bonsai_text.includes("protein"), false);
+
+  assert.ok(
+    protein_generated._result._result._generated_artifacts.some((artifact: any) =>
+      artifact._artifact_type === "entity" && artifact._artifact_id === protein_entity_id
+    ),
+  );
+
+  const unsupported =
+    await confirmed_v2_tracker_memory_for_test({
+      _message: "I want to track how many grams of protein I eat every day.",
+    });
+  const unsupported_handoff =
+    clone_test_json(unsupported._memory._planner_v2_generation_handoff);
+  unsupported_handoff._entities[0]._fields_detailed.push({
+    _id: "unsupported_amount",
+    _title: "Unsupported Amount",
+    _type: "currency",
+  });
+  let unsupported_error: any;
+  try {
+    await new PlannerV2GenerationAdapter().materialize_artifact({
+      _handoff: unsupported_handoff,
+      _item: {
+        _artifact_type: "view",
+        _artifact_id: "tracker_main",
+        _title: "Tracker Main",
+        _status: "pending",
+      } as any,
+      _app_id: "planner-v2-unsupported-control",
+      _env: "test",
+    });
+  } catch (error) {
+    unsupported_error = error;
+  }
+  assert.equal(unsupported_error?._code, "E_XVIBE_PLANNER_V2_UNSUPPORTED_XUI_CONTROL");
+  assert.equal(unsupported_error?._meta?._field_type, "currency");
+}
+
 async function assert_prompt_archetype(input: {
   _prompt: string;
   _archetype: XVibeInitialPlanningArchetype;
@@ -13500,6 +17392,8 @@ type XVibeGeneratedShoppingAcceptance = {
   _entities: Record<string, any>;
   _views: Record<string, any>;
   _flows: Record<string, any>;
+  _entry_view_id?: string;
+  _generated_view_operations?: string[];
   _module_specs: Record<string, any>;
   _module_creator_ops: string[];
   _xai_prompts: string[];
@@ -15258,13 +19152,15 @@ Do not create any new views or objects.`);
 async function apply_view_edit_for_visibility_test(input: {
   view: any;
   params: Record<string, unknown>;
-}): Promise<{ result: any; commands: any[]; persisted_view?: any }> {
+}): Promise<{ result: any; commands: any[]; events: any[]; persisted_view?: any }> {
   const module = new XVibeModule();
   const work_folder = await mkdtemp(path.join(tmpdir(), "xvibe-visibility-edit-"));
   const commands: any[] = [];
+  const events: any[] = [];
   let persisted_view: any;
   const original_execute = (_x as any).execute;
   const original_get_module = (_x as any).getModule;
+  const original_fire = (_xem as any).fire;
   try {
     (_x as any).getModule = (name: string) => {
       if (name === "server-xvm") {
@@ -15291,16 +19187,1058 @@ async function apply_view_edit_for_visibility_test(input: {
       }
       throw new Error(`Unexpected command ${cmd?._module}.${cmd?._op}`);
     };
+    (_xem as any).fire = (event: string, payload: any) => {
+      events.push({ event, payload });
+      if (typeof original_fire === "function") {
+        return original_fire.call(_xem, event, payload);
+      }
+      return undefined;
+    };
 
     const result = await (module as any)._apply_view_edit({
       _params: input.params,
     });
-    return { result, commands, persisted_view };
+    return { result, commands, events, persisted_view };
   } finally {
     (_x as any).execute = original_execute;
     (_x as any).getModule = original_get_module;
+    (_xem as any).fire = original_fire;
     await rm(work_folder, { recursive: true, force: true });
   }
+}
+
+function semantic_view_edit_planner_runtime_skills(): any {
+  return {
+    _objects: [
+      {
+        _id: "xpage",
+        _xtype: "xpage",
+        _design: {
+          _inspector: {
+            _fields: [
+              { _key: "_width", _label: "Width", _options: ["full", "readable"] },
+            ],
+          },
+        },
+      },
+      {
+        _id: "xsection",
+        _xtype: "xsection",
+        _design: {
+          _inspector: {
+            _fields: [
+              { _key: "_title", _label: "Title" },
+              { _key: "_subtitle", _label: "Subtitle" },
+              { _key: "_density", _label: "Density", _options: ["regular", "compact"] },
+              { _key: "_variant", _label: "Variant", _options: ["plain", "featured"] },
+            ],
+          },
+        },
+      },
+      {
+        _id: "xgallery",
+        _xtype: "xgallery",
+        _design: {
+          _semantic_children: [
+            {
+              _id: "item-template",
+              _label: "Item Template",
+              _role: "collection-item-template",
+              _kind: "group",
+              _path: "_item",
+              _children: [
+                {
+                  _id: "item-card",
+                  _label: "Card",
+                  _role: "item-card",
+                  _kind: "group",
+                  _path: "_styles._item",
+                  _style_path: "_styles._item._style",
+                  _capabilities: ["spacing", "layout", "appearance"],
+                },
+                {
+                  _id: "item-title",
+                  _label: "Title",
+                  _role: "title",
+                  _kind: "property",
+                  _path: "_title",
+                  _style_path: "_styles._title._style",
+                  _capabilities: ["typography", "spacing", "appearance"],
+                },
+              ],
+            },
+          ],
+        },
+      },
+      {
+        _id: "xlist",
+        _xtype: "xlist",
+        _design: {
+          _semantic_children: [
+            {
+              _id: "item-template",
+              _label: "Item Template",
+              _role: "collection-item-template",
+              _kind: "group",
+              _path: "_item",
+              _children: [
+                {
+                  _id: "item-row",
+                  _label: "Row",
+                  _role: "item-row",
+                  _kind: "group",
+                  _path: "_styles._item",
+                  _style_path: "_styles._item._style",
+                },
+                {
+                  _id: "item-title",
+                  _label: "Title",
+                  _role: "title",
+                  _kind: "property",
+                  _path: "_title",
+                  _style_path: "_styles._title._style",
+                },
+              ],
+            },
+          ],
+        },
+      },
+      {
+        _id: "canonical-path-card",
+        _xtype: "canonical-path-card",
+        _design: {
+          _semantic_children: [
+            {
+              _id: "item-template",
+              _label: "Item Template",
+              _role: "collection-item-template",
+              _kind: "group",
+              _path: "_item",
+              _children: [
+                {
+                  _id: "title",
+                  _label: "Title",
+                  _role: "title",
+                  _kind: "property",
+                  _path: "_item._title",
+                  _style_path: "_item._styles._title._style",
+                },
+              ],
+            },
+          ],
+        },
+      },
+      {
+        _id: "direct-card",
+        _xtype: "direct-card",
+        _design: {
+          _semantic_children: [
+            {
+              _id: "title",
+              _label: "Title",
+              _style_object_path: "_title_style",
+            },
+          ],
+        },
+      },
+      {
+        _id: "nested-one-level",
+        _xtype: "nested-one-level",
+        _design: {
+          _semantic_children: [
+            {
+              _id: "header",
+              _label: "Header",
+              _kind: "group",
+              _children: [
+                {
+                  _id: "title",
+                  _label: "Title",
+                  _style_object_path: "_header._title_style",
+                },
+              ],
+            },
+          ],
+        },
+      },
+      {
+        _id: "deep-panel",
+        _xtype: "deep-panel",
+        _design: {
+          _semantic_children: [
+            {
+              _id: "layout",
+              _label: "Layout",
+              _kind: "group",
+              _children: [
+                {
+                  _id: "region",
+                  _label: "Region",
+                  _kind: "group",
+                  _children: [
+                    {
+                      _id: "body",
+                      _label: "Body",
+                      _kind: "group",
+                      _children: [
+                        {
+                          _id: "title",
+                          _label: "Title",
+                          _style_object_path: "_body._title_style",
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      },
+    ],
+  };
+}
+
+function semantic_view_edit_planner_test_view(): any {
+  return {
+    _id: "main",
+    _type: "xpage",
+    _children: [
+      {
+        _id: "main-section",
+        _type: "xsection",
+        _title: "Main",
+        _subtitle: "Active area",
+        _density: "regular",
+      },
+      {
+        _id: "history-section",
+        _type: "xsection",
+        _title: "History",
+        _subtitle: "Recent changes",
+        _density: "regular",
+      },
+      {
+        _id: "xgallery",
+        _type: "xgallery",
+        _item: {
+          _title: "$row.name",
+        },
+      },
+      {
+        _id: "xlist",
+        _type: "xlist",
+        _item: {
+          _title: "$row.name",
+        },
+      },
+      {
+        _id: "canonical-path-card",
+        _type: "canonical-path-card",
+      },
+      {
+        _id: "direct-card",
+        _type: "direct-card",
+      },
+      {
+        _id: "nested-one-level",
+        _type: "nested-one-level",
+      },
+      {
+        _id: "deep-panel",
+        _type: "deep-panel",
+      },
+    ],
+  };
+}
+
+async function plan_semantic_view_edit_for_test(input: {
+  view: any;
+  params: Record<string, unknown>;
+  runtime_skills?: any;
+}): Promise<{ result: any; commands: any[]; events: any[]; persisted_view?: any }> {
+  const module = new XVibeModule();
+  const work_folder = await mkdtemp(path.join(tmpdir(), "xvibe-semantic-plan-"));
+  const commands: any[] = [];
+  const events: any[] = [];
+  let persisted_view: any;
+  const original_execute = (_x as any).execute;
+  const original_get_module = (_x as any).getModule;
+  const original_fire = (_xem as any).fire;
+  try {
+    (_x as any).getModule = (name: string) => {
+      if (name === "server-xvm") {
+        return { _work_folder: work_folder };
+      }
+      return typeof original_get_module === "function"
+        ? original_get_module.call(_x, name)
+        : undefined;
+    };
+    (_x as any).execute = async (cmd: any) => {
+      commands.push(cmd);
+      if (cmd?._module === "xai") {
+        throw new Error("semantic view edit planning must not invoke a provider");
+      }
+      if (cmd?._module === "xvibe" && cmd?._op === "apply-view-edit") {
+        return (module as any)._apply_view_edit({ _params: cmd._params });
+      }
+      if (cmd?._module === "server-xvm" && cmd?._op === "list_views") {
+        return { _ok: true, _result: { _views: [{ _id: "main" }] } };
+      }
+      if (cmd?._module === "server-xvm" && cmd?._op === "get_view") {
+        return { _ok: true, _result: { _view: clone_test_json(persisted_view ?? input.view) } };
+      }
+      if (cmd?._module === "server-xvm" && cmd?._op === "push_update") {
+        persisted_view = clone_test_json(cmd._params._view);
+        return { _ok: true, _result: { _version: 2 } };
+      }
+      if (cmd?._module === "server-xvm" && cmd?._op === "get-project-memory") {
+        return { _ok: false, _error: { _code: "E_TEST_NO_MEMORY" } };
+      }
+      throw new Error(`Unexpected command ${cmd?._module}.${cmd?._op}`);
+    };
+    (_xem as any).fire = (event: string, payload: any) => {
+      events.push({ event, payload });
+      if (typeof original_fire === "function") {
+        return original_fire.call(_xem, event, payload);
+      }
+      return undefined;
+    };
+    if (input.runtime_skills) {
+      await (module as any)._sync_skills({
+        _params: {
+          _app_id: input.params._app_id,
+          _env: input.params._env,
+          _mode: "runtime",
+          _skills: input.runtime_skills,
+        },
+      });
+    }
+
+    const result = await (module as any)._plan_semantic_view_edit({
+      _params: input.params,
+    });
+    return { result, commands, events, persisted_view };
+  } finally {
+    (_x as any).execute = original_execute;
+    (_x as any).getModule = original_get_module;
+    (_xem as any).fire = original_fire;
+    await rm(work_folder, { recursive: true, force: true });
+  }
+}
+
+async function assert_semantic_structured_view_edit_planning_v1(): Promise<void> {
+  const runtime_skills = semantic_view_edit_planner_runtime_skills();
+  const main_section = await plan_semantic_view_edit_for_test({
+    view: semantic_view_edit_planner_test_view(),
+    runtime_skills,
+    params: {
+      _app_id: "semantic-plan-test",
+      _env: "default",
+      _view_id: "main",
+      _target: {
+        _label: "Main",
+        _type: "xsection",
+      },
+      _changes: [
+        { _semantic_property: "density", _value: "compact" },
+        { _semantic_property: "title", _value: "Active Records" },
+      ],
+    },
+  });
+  assert.equal(main_section.result._ok, true, JSON.stringify(main_section.result));
+  assert.equal(main_section.result._applied, false);
+  assert.equal(main_section.result._plan._type, "mutation-plan");
+  assert.equal(main_section.result._plan._can_apply, true);
+  assert.equal(main_section.result._plan._steps.length, 2);
+  assert.equal(main_section.result._plan._steps[0]._primitive._op, "apply-view-edit");
+  assert.equal(main_section.result._plan._steps[0]._primitive._params._property_name, "_density");
+  assert.equal(main_section.result._plan._steps[0]._primitive._params._property_value, "compact");
+  assert.equal(main_section.result._plan._steps[1]._primitive._params._property_name, "_title");
+  assert.equal(main_section.result._plan._steps[1]._primitive._params._property_value, "Active Records");
+  assert.equal(main_section.persisted_view, undefined);
+  assert.equal(main_section.commands.some((cmd) => cmd?._module === "server-xvm" && cmd?._op === "push_update"), false);
+  assert.equal(main_section.commands.some((cmd) => cmd?._module === "xai"), false);
+
+  const subtitle_target = await plan_semantic_view_edit_for_test({
+    view: semantic_view_edit_planner_test_view(),
+    runtime_skills,
+    params: {
+      _app_id: "semantic-plan-subtitle-test",
+      _env: "default",
+      _view_id: "main",
+      _target: {
+        _subtitle: "Recent changes",
+        _type: "xsection",
+      },
+      _changes: [
+        { _semantic_property: "variant", _value: "featured" },
+      ],
+    },
+  });
+  assert.equal(subtitle_target.result._ok, true, JSON.stringify(subtitle_target.result));
+  assert.equal(subtitle_target.result._resolved_target._id, "history-section");
+  assert.equal(subtitle_target.result._plan._steps[0]._primitive._params._property_name, "_variant");
+
+  const page_width = await plan_semantic_view_edit_for_test({
+    view: semantic_view_edit_planner_test_view(),
+    runtime_skills,
+    params: {
+      _app_id: "semantic-plan-page-test",
+      _env: "default",
+      _view_id: "main",
+      _target: {
+        _type: "xpage",
+      },
+      _changes: [
+        { _semantic_property: "width", _value: "readable" },
+      ],
+    },
+  });
+  assert.equal(page_width.result._ok, true, JSON.stringify(page_width.result));
+  assert.equal(page_width.result._resolved_target._id, "main");
+  assert.equal(page_width.result._plan._steps[0]._primitive._params._property_name, "_width");
+  assert.equal(page_width.result._plan._steps[0]._primitive._params._property_value, "readable");
+
+  const invalid_option = await plan_semantic_view_edit_for_test({
+    view: semantic_view_edit_planner_test_view(),
+    runtime_skills,
+    params: {
+      _app_id: "semantic-plan-invalid-option-test",
+      _env: "default",
+      _view_id: "main",
+      _target: {
+        _type: "xpage",
+      },
+      _changes: [
+        { _semantic_property: "width", _value: "wide" },
+      ],
+    },
+  });
+  assert.equal(invalid_option.result._ok, false);
+  assert.equal(invalid_option.result._reason, "invalid_option");
+  assert.deepEqual(invalid_option.result._details._options, ["full", "readable"]);
+  assert.equal(invalid_option.persisted_view, undefined);
+
+  const direct_child_style = await plan_semantic_view_edit_for_test({
+    view: semantic_view_edit_planner_test_view(),
+    runtime_skills,
+    params: {
+      _app_id: "semantic-plan-direct-child-style-test",
+      _env: "default",
+      _view_id: "main",
+      _target: {
+        _id: "direct-card",
+        _type: "direct-card",
+        _semantic_child: "title",
+      },
+      _changes: [
+        { _semantic_property: "font-size", _value: "18px" },
+      ],
+    },
+  });
+  assert.equal(direct_child_style.result._ok, true, JSON.stringify(direct_child_style.result));
+  assert.equal(direct_child_style.result._semantic_child._semantic_path, "title");
+  assert.equal(direct_child_style.result._plan._steps[0]._semantic_path, "title");
+  assert.equal(direct_child_style.result._plan._steps[0]._primitive._params._style_object_path, "_title_style");
+
+  const one_level_child_style = await plan_semantic_view_edit_for_test({
+    view: semantic_view_edit_planner_test_view(),
+    runtime_skills,
+    params: {
+      _app_id: "semantic-plan-one-level-child-style-test",
+      _env: "default",
+      _view_id: "main",
+      _target: {
+        _id: "nested-one-level",
+        _type: "nested-one-level",
+        _semantic_child: "title",
+      },
+      _changes: [
+        { _semantic_property: "font-size", _value: "19px" },
+      ],
+    },
+  });
+  assert.equal(one_level_child_style.result._ok, true, JSON.stringify(one_level_child_style.result));
+  assert.equal(one_level_child_style.result._semantic_child._semantic_path, "header.title");
+  assert.equal(one_level_child_style.result._plan._steps[0]._primitive._params._style_object_path, "_header._title_style");
+
+  const deep_child_style = await plan_semantic_view_edit_for_test({
+    view: semantic_view_edit_planner_test_view(),
+    runtime_skills,
+    params: {
+      _app_id: "semantic-plan-deep-child-style-test",
+      _env: "default",
+      _view_id: "main",
+      _target: {
+        _id: "deep-panel",
+        _type: "deep-panel",
+        _semantic_child: "title",
+      },
+      _changes: [
+        { _semantic_property: "font-size", _value: "20px" },
+      ],
+    },
+  });
+  assert.equal(deep_child_style.result._ok, true, JSON.stringify(deep_child_style.result));
+  assert.equal(deep_child_style.result._semantic_child._semantic_path, "layout.region.body.title");
+  assert.equal(deep_child_style.result._plan._steps[0]._primitive._params._style_object_path, "_body._title_style");
+
+  const gallery_style = await plan_semantic_view_edit_for_test({
+    view: semantic_view_edit_planner_test_view(),
+    runtime_skills,
+    params: {
+      _app_id: "semantic-plan-gallery-style-test",
+      _env: "default",
+      _view_id: "main",
+      _target: {
+        _id: "xgallery",
+        _semantic_child: "title",
+      },
+      _changes: [
+        { _semantic_property: "font-size", _value: "20px" },
+      ],
+    },
+  });
+  assert.equal(gallery_style.result._ok, true, JSON.stringify(gallery_style.result));
+  const gallery_params = gallery_style.result._plan._steps[0]._primitive._params;
+  assert.equal(gallery_params._edit_action, "set-style");
+  assert.equal(gallery_params._target_id, "xgallery");
+  assert.equal(gallery_params._style_object_path, "_item._styles._title._style");
+  assert.equal(gallery_params._style_property, "font-size");
+  assert.equal(gallery_params._style_value, "20px");
+  assert.equal(gallery_style.result._semantic_child._semantic_path, "item-template.item-title");
+  assert.equal(gallery_style.result._semantic_child._property_path, "_item._title");
+  assert.deepEqual(gallery_style.result._semantic_child._capabilities, ["typography", "spacing", "appearance"]);
+
+  const gallery_property = await plan_semantic_view_edit_for_test({
+    view: semantic_view_edit_planner_test_view(),
+    runtime_skills,
+    params: {
+      _app_id: "semantic-plan-gallery-property-test",
+      _env: "default",
+      _view_id: "main",
+      _target: {
+        _id: "xgallery",
+        _semantic_child: "title",
+      },
+      _changes: [
+        { _semantic_property: "title", _value: "$row.display_name" },
+      ],
+    },
+  });
+  assert.equal(gallery_property.result._ok, true, JSON.stringify(gallery_property.result));
+  const gallery_property_params = gallery_property.result._plan._steps[0]._primitive._params;
+  assert.equal(gallery_property_params._edit_action, "set-property");
+  assert.equal(gallery_property_params._property_path, "_item._title");
+  assert.equal(gallery_property_params._property_value, "$row.display_name");
+
+  const gallery_style_apply = await plan_semantic_view_edit_for_test({
+    view: semantic_view_edit_planner_test_view(),
+    runtime_skills,
+    params: {
+      _app_id: "semantic-plan-gallery-style-apply-test",
+      _env: "default",
+      _view_id: "main",
+      _apply: true,
+      _target: {
+        _id: "xgallery",
+        _type: "xgallery",
+        _semantic_child: "title",
+      },
+      _changes: [
+        { _semantic_property: "font-size", _value: "20px" },
+      ],
+    },
+  });
+  assert.equal(gallery_style_apply.result._ok, true, JSON.stringify(gallery_style_apply.result));
+  assert.equal(gallery_style_apply.result._applied, true);
+  const persisted_gallery = find_json_object_by_id(gallery_style_apply.persisted_view, "xgallery");
+  assert.equal(persisted_gallery?._type, "xgallery");
+  assert.equal(persisted_gallery?._item?._title, "$row.name");
+  assert.equal(persisted_gallery?._item?._styles?._title?._style?.["font-size"], "20px");
+
+  const list_style = await plan_semantic_view_edit_for_test({
+    view: semantic_view_edit_planner_test_view(),
+    runtime_skills,
+    params: {
+      _app_id: "semantic-plan-list-style-test",
+      _env: "default",
+      _view_id: "main",
+      _target: {
+        _id: "xlist",
+        _type: "xlist",
+        _semantic_child: "title",
+      },
+      _changes: [
+        { _semantic_property: "font-size", _value: "20px" },
+      ],
+    },
+  });
+  assert.equal(list_style.result._ok, true, JSON.stringify(list_style.result));
+  assert.equal(list_style.result._semantic_child._semantic_path, "item-template.item-title");
+  assert.equal(list_style.result._semantic_child._property_path, "_item._title");
+  assert.equal(list_style.result._plan._steps[0]._primitive._params._target_id, "xlist");
+  assert.equal(list_style.result._plan._steps[0]._primitive._params._style_object_path, "_item._styles._title._style");
+
+  const canonical_path_style = await plan_semantic_view_edit_for_test({
+    view: semantic_view_edit_planner_test_view(),
+    runtime_skills,
+    params: {
+      _app_id: "semantic-plan-canonical-path-test",
+      _env: "default",
+      _view_id: "main",
+      _target: {
+        _id: "canonical-path-card",
+        _type: "canonical-path-card",
+        _semantic_child: "title",
+      },
+      _changes: [
+        { _semantic_property: "font-size", _value: "20px" },
+      ],
+    },
+  });
+  assert.equal(canonical_path_style.result._ok, true, JSON.stringify(canonical_path_style.result));
+  assert.equal(
+    canonical_path_style.result._plan._steps[0]._primitive._params._style_object_path,
+    "_item._styles._title._style",
+  );
+  assert.equal(canonical_path_style.result._semantic_child._property_path, "_item._title");
+
+  const duplicate_nested_child = await plan_semantic_view_edit_for_test({
+    view: semantic_view_edit_planner_test_view(),
+    runtime_skills: {
+      _objects: [
+        {
+          _id: "xgallery",
+          _xtype: "xgallery",
+          _design: {
+            _semantic_children: [
+              {
+                _id: "item-template",
+                _children: [
+                  {
+                    _id: "card",
+                    _children: [
+                      {
+                        _id: "body",
+                        _children: [
+                          { _id: "title", _label: "Title", _style_object_path: "_item._styles._title._style" },
+                        ],
+                      },
+                      {
+                        _id: "footer",
+                        _children: [
+                          { _id: "title", _label: "Title", _style_object_path: "_item._styles._footer_title._style" },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    },
+    params: {
+      _app_id: "semantic-plan-duplicate-child-test",
+      _env: "default",
+      _view_id: "main",
+      _target: {
+        _id: "xgallery",
+        _type: "xgallery",
+        _semantic_child: "title",
+      },
+      _changes: [
+        { _semantic_property: "font-size", _value: "20px" },
+      ],
+    },
+  });
+  assert.equal(duplicate_nested_child.result._ok, false);
+  assert.equal(duplicate_nested_child.result._reason, "semantic_child_ambiguous");
+  assert.equal(duplicate_nested_child.result._details._needs_disambiguation, true);
+  assert.deepEqual(
+    duplicate_nested_child.result._details._candidates.map((candidate: any) => candidate._semantic_path),
+    ["item-template.card.body.title", "item-template.card.footer.title"],
+  );
+
+  const ambiguous = await plan_semantic_view_edit_for_test({
+    view: {
+      ...semantic_view_edit_planner_test_view(),
+      _children: [
+        ...semantic_view_edit_planner_test_view()._children,
+        {
+          _id: "duplicate-main-section",
+          _type: "xsection",
+          _title: "Main",
+        },
+      ],
+    },
+    runtime_skills,
+    params: {
+      _app_id: "semantic-plan-ambiguous-test",
+      _env: "default",
+      _view_id: "main",
+      _target: {
+        _label: "Main",
+        _type: "xsection",
+      },
+      _changes: [
+        { _semantic_property: "title", _value: "Active Records" },
+      ],
+    },
+  });
+  assert.equal(ambiguous.result._ok, false);
+  assert.equal(ambiguous.result._reason, "target_ambiguous");
+  assert.equal(ambiguous.result._details._needs_disambiguation, true);
+  assert.equal(ambiguous.result._details._candidates.length, 2);
+
+  const not_found = await plan_semantic_view_edit_for_test({
+    view: semantic_view_edit_planner_test_view(),
+    runtime_skills,
+    params: {
+      _app_id: "semantic-plan-not-found-test",
+      _env: "default",
+      _view_id: "main",
+      _target: {
+        _label: "Missing",
+        _type: "xsection",
+      },
+      _changes: [
+        { _semantic_property: "title", _value: "Active Records" },
+      ],
+    },
+  });
+  assert.equal(not_found.result._ok, false);
+  assert.equal(not_found.result._reason, "target_not_found");
+
+  const unsupported_property = await plan_semantic_view_edit_for_test({
+    view: semantic_view_edit_planner_test_view(),
+    runtime_skills,
+    params: {
+      _app_id: "semantic-plan-unsupported-property-test",
+      _env: "default",
+      _view_id: "main",
+      _target: {
+        _label: "History",
+        _type: "xsection",
+      },
+      _changes: [
+        { _semantic_property: "tone", _value: "quiet" },
+      ],
+    },
+  });
+  assert.equal(unsupported_property.result._ok, false);
+  assert.equal(unsupported_property.result._reason, "semantic_property_unsupported");
+
+  const child_not_found = await plan_semantic_view_edit_for_test({
+    view: semantic_view_edit_planner_test_view(),
+    runtime_skills,
+    params: {
+      _app_id: "semantic-plan-child-not-found-test",
+      _env: "default",
+      _view_id: "main",
+      _target: {
+        _id: "xgallery",
+        _semantic_child: "badge",
+      },
+      _changes: [
+        { _semantic_property: "font-size", _value: "20px" },
+      ],
+    },
+  });
+  assert.equal(child_not_found.result._ok, false);
+  assert.equal(child_not_found.result._reason, "semantic_child_not_found");
+
+  const style_path_unavailable = await plan_semantic_view_edit_for_test({
+    view: semantic_view_edit_planner_test_view(),
+    runtime_skills: {
+      _objects: [
+        {
+          _id: "xgallery",
+          _xtype: "xgallery",
+          _design: {
+            _semantic_children: [
+              { _key: "title", _label: "Title" },
+            ],
+          },
+        },
+      ],
+    },
+    params: {
+      _app_id: "semantic-plan-style-path-unavailable-test",
+      _env: "default",
+      _view_id: "main",
+      _target: {
+        _id: "xgallery",
+        _semantic_child: "title",
+      },
+      _changes: [
+        { _semantic_property: "font-size", _value: "20px" },
+      ],
+    },
+  });
+  assert.equal(style_path_unavailable.result._ok, false);
+  assert.equal(style_path_unavailable.result._reason, "style_path_unavailable");
+
+  const applied = await plan_semantic_view_edit_for_test({
+    view: semantic_view_edit_planner_test_view(),
+    runtime_skills,
+    params: {
+      _app_id: "semantic-plan-apply-test",
+      _env: "default",
+      _view_id: "main",
+      _apply: true,
+      _target: {
+        _label: "Main",
+        _type: "xsection",
+      },
+      _changes: [
+        { _semantic_property: "title", _value: "Active Records" },
+      ],
+    },
+  });
+  assert.equal(applied.result._ok, true, JSON.stringify(applied.result));
+  assert.equal(applied.result._applied, true);
+  assert.equal(applied.result._apply_result._ok, true);
+  assert.equal(find_json_object_by_id(applied.persisted_view, "main-section")?._title, "Active Records");
+  assert.equal(applied.commands.some((cmd) => cmd?._module === "server-xvm" && cmd?._op === "push_update"), true);
+  assert.equal(applied.commands.some((cmd) => cmd?._module === "xai"), false);
+
+  const planner_source = await readFile(
+    new URL("../src/XVIBE/StructuredEditing/SemanticViewEditPlanner.ts", import.meta.url),
+    "utf8",
+  );
+  assert.equal(/xgallery|xlist/i.test(planner_source), false);
+}
+
+const XDASHBOARD_PALETTE_TYPES = [
+  "badge",
+  "card",
+  "divider",
+  "drawer",
+  "empty",
+  "field",
+  "grid",
+  "igroup",
+  "kpi-card",
+  "modal",
+  "navlist",
+  "scroll",
+  "search",
+  "sidebar",
+  "spacer",
+  "stack",
+  "table",
+  "toast",
+  "toolbar",
+  "xcalendar",
+  "xgallery",
+  "xkanban",
+  "xlist",
+  "xsection",
+  "xselect",
+  "xstats",
+  "xtimeline",
+];
+
+async function assert_runtime_xui_types_preserve_package_palette_components(): Promise<void> {
+  for (const type of XDASHBOARD_PALETTE_TYPES) {
+    const child_id = `palette-${type}`;
+    const applied = await apply_view_edit_for_visibility_test({
+      view: {
+        _id: "main",
+        _type: "view",
+        _children: [],
+      },
+      params: {
+        _app_id: `runtime-xui-type-${type}`,
+        _env: "default",
+        _view_id: "main",
+        _edit_action: "add-child",
+        _target_id: "main",
+        _target_type: "view",
+        _runtime_xui_types: XDASHBOARD_PALETTE_TYPES,
+        _child: {
+          _id: child_id,
+          _type: type,
+        },
+      },
+    });
+
+    assert.equal(applied.result._ok, true, `${type}: ${JSON.stringify(applied.result)}`);
+    assert.equal(
+      find_json_object_by_id(applied.persisted_view, child_id)?._type,
+      type,
+      `${type} must persist without repair downgrade`,
+    );
+  }
+
+  const runtime_type_preserved_with_legacy_repair_name = await apply_view_edit_for_visibility_test({
+    view: {
+      _id: "main",
+      _type: "view",
+      _children: [],
+    },
+    params: {
+      _app_id: "runtime-xui-type-preserve-badge",
+      _env: "default",
+      _view_id: "main",
+      _edit_action: "add-child",
+      _target_id: "main",
+      _target_type: "view",
+      _runtime_xui_types: ["badge"],
+      _child: {
+        _id: "runtime-badge",
+        _type: "badge",
+        _text: "Active",
+      },
+    },
+  });
+  assert.equal(runtime_type_preserved_with_legacy_repair_name.result._ok, true);
+  assert.equal(
+    find_json_object_by_id(runtime_type_preserved_with_legacy_repair_name.persisted_view, "runtime-badge")?._type,
+    "badge",
+  );
+
+  const unsupported_type = await apply_view_edit_for_visibility_test({
+    view: {
+      _id: "main",
+      _type: "view",
+      _children: [],
+    },
+    params: {
+      _app_id: "runtime-xui-type-unsupported",
+      _env: "default",
+      _view_id: "main",
+      _edit_action: "add-child",
+      _target_id: "main",
+      _target_type: "view",
+      _child: {
+        _id: "unsupported-widget",
+        _type: "unknown-widget",
+      },
+    },
+  });
+  assert.equal(unsupported_type.result._ok, false);
+  assert.equal(unsupported_type.result._error?._code, XVIBE_UNSUPPORTED_XUI_TYPE);
+  assert.equal(unsupported_type.persisted_view, undefined);
+
+  const duplicate_existing_id = await apply_view_edit_for_visibility_test({
+    view: {
+      _id: "main",
+      _type: "view",
+      _children: [
+        {
+          _id: "existing-label",
+          _type: "label",
+          _text: "Existing",
+        },
+      ],
+    },
+    params: {
+      _app_id: "add-child-duplicate-existing-id",
+      _env: "default",
+      _view_id: "main",
+      _edit_action: "add-child",
+      _target_id: "main",
+      _target_type: "view",
+      _child: {
+        _id: "existing-label",
+        _type: "label",
+        _text: "Different",
+      },
+    },
+  });
+  assert.equal(duplicate_existing_id.result._ok, false);
+  assert.equal(duplicate_existing_id.result._reason, "duplicate_id");
+  assert.equal(
+    duplicate_existing_id.commands.some((cmd) => cmd?._module === "server-xvm" && cmd?._op === "push_update"),
+    false,
+  );
+
+  const add_child_core = await apply_view_edit_for_visibility_test({
+    view: {
+      _id: "main",
+      _type: "view",
+      _children: [],
+    },
+    params: {
+      _app_id: "add-child-core-contract",
+      _env: "default",
+      _view_id: "main",
+      _edit_action: "add-child",
+      _target_id: "main",
+      _target_type: "view",
+      _child: {
+        _id: "core-label",
+        _type: "label",
+        _text: "Core",
+      },
+    },
+  });
+  assert.equal(add_child_core.result._ok, true);
+  assert.equal(add_child_core.result._mutation_action, "add-child");
+  assert.equal(add_child_core.result._target_id, "main");
+  assert.equal(add_child_core.result._persisted_version, 2);
+  assert.equal(find_json_object_by_id(add_child_core.persisted_view, "core-label")?._type, "label");
+  assert.equal(
+    add_child_core.events.some((entry) =>
+      entry.event === "vibe:view-updated" &&
+      entry.payload?._view_id === "main" &&
+      entry.payload?._source_view_id === "main"
+    ),
+    true,
+  );
+}
+
+async function assert_scoped_runtime_skills_are_read_without_latest_fallback(): Promise<void> {
+  const module = new XVibeModule();
+  await (module as any)._sync_skills({
+    _params: {
+      _app_id: "scoped-runtime-a",
+      _env: "default",
+      _mode: "runtime",
+      _skills: {
+        _runtime: { _engine_id: "client-a", _version: "test" },
+        _modules: [
+          {
+            _name: "xui",
+            _objects: [
+              {
+                _id: "xdeck",
+                _type: "view-skill",
+                _category: "collection-presentation",
+              },
+            ],
+          },
+        ],
+      },
+    },
+  });
+
+  const exact = await (module as any)._get_runtime_skills({
+    _params: {
+      _app_id: "scoped-runtime-a",
+      _env: "default",
+      _mode: "runtime",
+    },
+  });
+  assert.equal(exact._ok, true, JSON.stringify(exact));
+  assert.equal(exact._result._found, true);
+  assert.equal(exact._result._skills._modules[0]._objects[0]._id, "xdeck");
+
+  const other = await (module as any)._get_runtime_skills({
+    _params: {
+      _app_id: "scoped-runtime-b",
+      _env: "default",
+      _mode: "runtime",
+    },
+  });
+  assert.equal(other._ok, true, JSON.stringify(other));
+  assert.equal(other._result._found, false);
+  assert.equal(other._result._skills, null);
 }
 
 async function assert_explicit_object_visibility_apply_contract(): Promise<void> {
@@ -15713,6 +20651,624 @@ async function assert_primary_presentation_replace_object_round_trip_apply_contr
   });
   assert.equal(set_property_type_mismatch.result._ok, false);
   assert.equal(set_property_type_mismatch.persisted_view, undefined);
+}
+
+async function assert_nested_structured_view_edit_contract(): Promise<void> {
+  const view = {
+    _id: "main",
+    _type: "view",
+    _children: [
+      {
+        _id: "compound-1",
+        _type: "compound-card",
+        _text: "Owner text",
+        _title: {
+          _text: "Before",
+          _role: "heading",
+        },
+        _actions: [
+          {
+            _id: "primary-action",
+            _text: "Go",
+            _role: "primary",
+          },
+          {
+            _text: "Stay",
+          },
+        ],
+        _title_style: {
+          color: "#111827",
+          "font-size": "18px",
+        },
+        _summary_style: {
+          color: "#334155",
+        },
+      },
+    ],
+  };
+
+  const nested_title = await apply_view_edit_for_visibility_test({
+    view,
+    params: {
+      _app_id: "nested-edit-test",
+      _env: "default",
+      _view_id: "main",
+      _target_id: "compound-1",
+      _target_type: "compound-card",
+      _edit_action: "set-property",
+      _property_path: "_title._text",
+      _property_value: "Ready",
+    },
+  });
+  assert.equal(nested_title.result._ok, true);
+  assert.equal(find_json_object_by_id(nested_title.persisted_view, "compound-1")?._title?._text, "Ready");
+  assert.equal(find_json_object_by_id(nested_title.persisted_view, "compound-1")?._title?._role, "heading");
+  assert.equal(nested_title.result._mutation?._property_path, "_title._text");
+
+  const nested_array_item = await apply_view_edit_for_visibility_test({
+    view,
+    params: {
+      _app_id: "nested-array-edit-test",
+      _env: "default",
+      _view_id: "main",
+      _target_id: "compound-1",
+      _target_type: "compound-card",
+      _edit_action: "set-property",
+      _property_path: "_actions[0]._text",
+      _property_value: "Launch",
+    },
+  });
+  assert.equal(nested_array_item.result._ok, true);
+  assert.equal(find_json_object_by_id(nested_array_item.persisted_view, "compound-1")?._actions?.[0]?._text, "Launch");
+  assert.equal(find_json_object_by_id(nested_array_item.persisted_view, "compound-1")?._actions?.[1]?._text, "Stay");
+
+  const nested_style = await apply_view_edit_for_visibility_test({
+    view,
+    params: {
+      _app_id: "nested-style-edit-test",
+      _env: "default",
+      _view_id: "main",
+      _target_id: "compound-1",
+      _target_type: "compound-card",
+      _edit_action: "set-style",
+      _style_object_path: "_title_style",
+      _style_property: "font-weight",
+      _style_value: "700",
+    },
+  });
+  assert.equal(nested_style.result._ok, true);
+  assert.deepEqual(find_json_object_by_id(nested_style.persisted_view, "compound-1")?._title_style, {
+    color: "#111827",
+    "font-size": "18px",
+    "font-weight": "700",
+  });
+  assert.deepEqual(find_json_object_by_id(nested_style.persisted_view, "compound-1")?._summary_style, {
+    color: "#334155",
+  });
+  assert.equal(nested_style.result._mutation?._style_object_path, "_title_style");
+
+  const semantic_style_view = {
+    _id: "main",
+    _type: "view",
+    _children: [
+      {
+        _id: "xgallery",
+        _type: "xgallery",
+        _item: {
+          _title: "$row.name",
+          _styles: {
+            _image: {
+              _style: {
+                width: "120px",
+              },
+            },
+          },
+        },
+      },
+    ],
+  };
+
+  const create_missing_styles = await apply_view_edit_for_visibility_test({
+    view: semantic_style_view,
+    params: {
+      _app_id: "semantic-style-create-test",
+      _env: "default",
+      _view_id: "main",
+      _target_id: "xgallery",
+      _target_type: "xgallery",
+      _edit_action: "set-style",
+      _style_object_path: "_item._styles._title._style",
+      _style_property: "font-size",
+      _style_value: "24px",
+    },
+  });
+  assert.equal(create_missing_styles.result._ok, true);
+  const created_gallery = find_json_object_by_id(create_missing_styles.persisted_view, "xgallery");
+  assert.equal(created_gallery?._item?._title, "$row.name");
+  assert.deepEqual(created_gallery?._item?._styles?._title?._style, {
+    "font-size": "24px",
+  });
+  assert.deepEqual(created_gallery?._item?._styles?._image?._style, {
+    width: "120px",
+  });
+
+  const merge_missing_styles = await apply_view_edit_for_visibility_test({
+    view: create_missing_styles.persisted_view,
+    params: {
+      _app_id: "semantic-style-merge-test",
+      _env: "default",
+      _view_id: "main",
+      _target_id: "xgallery",
+      _target_type: "xgallery",
+      _edit_action: "set-style",
+      _style_object_path: "_item._styles._title._style",
+      _style_property: "font-weight",
+      _style_value: "600",
+    },
+  });
+  assert.equal(merge_missing_styles.result._ok, true);
+  assert.deepEqual(find_json_object_by_id(merge_missing_styles.persisted_view, "xgallery")?._item?._styles?._title?._style, {
+    "font-size": "24px",
+    "font-weight": "600",
+  });
+  assert.equal(find_json_object_by_id(merge_missing_styles.persisted_view, "xgallery")?._item?._title, "$row.name");
+  assert.deepEqual(find_json_object_by_id(merge_missing_styles.persisted_view, "xgallery")?._item?._styles?._image?._style, {
+    width: "120px",
+  });
+
+  const create_missing_surface = await apply_view_edit_for_visibility_test({
+    view: {
+      _id: "main",
+      _type: "view",
+      _children: [
+        {
+          _id: "xgallery",
+          _type: "xgallery",
+          _item: {
+            _title: "$row.name",
+            _styles: {},
+          },
+        },
+      ],
+    },
+    params: {
+      _app_id: "semantic-style-surface-create-test",
+      _env: "default",
+      _view_id: "main",
+      _target_id: "xgallery",
+      _target_type: "xgallery",
+      _edit_action: "set-style",
+      _style_object_path: "_item._styles._title._style",
+      _style_property: "font-size",
+      _style_value: "24px",
+    },
+  });
+  assert.equal(create_missing_surface.result._ok, true);
+  assert.deepEqual(find_json_object_by_id(create_missing_surface.persisted_view, "xgallery")?._item?._styles?._title?._style, {
+    "font-size": "24px",
+  });
+
+  const create_missing_final_style = await apply_view_edit_for_visibility_test({
+    view: {
+      _id: "main",
+      _type: "view",
+      _children: [
+        {
+          _id: "xgallery",
+          _type: "xgallery",
+          _item: {
+            _title: "$row.name",
+            _styles: {
+              _title: {},
+            },
+          },
+        },
+      ],
+    },
+    params: {
+      _app_id: "semantic-style-final-create-test",
+      _env: "default",
+      _view_id: "main",
+      _target_id: "xgallery",
+      _target_type: "xgallery",
+      _edit_action: "set-style",
+      _style_object_path: "_item._styles._title._style",
+      _style_property: "font-size",
+      _style_value: "24px",
+    },
+  });
+  assert.equal(create_missing_final_style.result._ok, true);
+  assert.deepEqual(find_json_object_by_id(create_missing_final_style.persisted_view, "xgallery")?._item?._styles?._title?._style, {
+    "font-size": "24px",
+  });
+
+  const preserve_structured_slot_styles = await apply_view_edit_for_visibility_test({
+    view: {
+      _id: "main",
+      _type: "view",
+      _children: [
+        {
+          _id: "xgallery",
+          _type: "xgallery",
+          _item: {
+            _title: "$row.name",
+            _styles: {
+              _item: {
+                _style: {
+                  display: "grid",
+                },
+              },
+            },
+          },
+        },
+      ],
+    },
+    params: {
+      _app_id: "semantic-style-structured-slot-preserve-test",
+      _env: "default",
+      _view_id: "main",
+      _target_id: "xgallery",
+      _target_type: "xgallery",
+      _edit_action: "set-style",
+      _style_object_path: "_item._styles._title._style",
+      _style_property: "font-size",
+      _style_value: "24px",
+    },
+  });
+  assert.equal(preserve_structured_slot_styles.result._ok, true);
+  assert.deepEqual(find_json_object_by_id(preserve_structured_slot_styles.persisted_view, "xgallery")?._item?._styles?._item?._style, {
+    display: "grid",
+  });
+  assert.deepEqual(find_json_object_by_id(preserve_structured_slot_styles.persisted_view, "xgallery")?._item?._styles?._title?._style, {
+    "font-size": "24px",
+  });
+
+  const conflicting_primitive_parent = await apply_view_edit_for_visibility_test({
+    view: {
+      _id: "main",
+      _type: "view",
+      _children: [
+        {
+          _id: "xgallery",
+          _type: "xgallery",
+          _item: {
+            _title: "$row.name",
+            _styles: "invalid",
+          },
+        },
+      ],
+    },
+    params: {
+      _app_id: "semantic-style-conflict-test",
+      _env: "default",
+      _view_id: "main",
+      _target_id: "xgallery",
+      _target_type: "xgallery",
+      _edit_action: "set-style",
+      _style_object_path: "_item._styles._title._style",
+      _style_property: "font-size",
+      _style_value: "24px",
+    },
+  });
+  assert.equal(conflicting_primitive_parent.result._ok, false);
+  assert.equal(conflicting_primitive_parent.result._reason, "style_object_path_parent_not_object");
+  assert.equal(conflicting_primitive_parent.persisted_view, undefined);
+
+  const malformed_style_path = await apply_view_edit_for_visibility_test({
+    view: semantic_style_view,
+    params: {
+      _app_id: "semantic-style-malformed-path-test",
+      _env: "default",
+      _view_id: "main",
+      _target_id: "xgallery",
+      _target_type: "xgallery",
+      _edit_action: "set-style",
+      _style_object_path: "_item.._styles._title._style",
+      _style_property: "font-size",
+      _style_value: "24px",
+    },
+  });
+  assert.equal(malformed_style_path.result._ok, false);
+  assert.equal(malformed_style_path.result._reason, "invalid_style_object_path");
+  assert.equal(malformed_style_path.persisted_view, undefined);
+
+  const prototype_style_path = await apply_view_edit_for_visibility_test({
+    view: semantic_style_view,
+    params: {
+      _app_id: "semantic-style-prototype-path-test",
+      _env: "default",
+      _view_id: "main",
+      _target_id: "xgallery",
+      _target_type: "xgallery",
+      _edit_action: "set-style",
+      _style_object_path: "_item.__proto__._style",
+      _style_property: "font-size",
+      _style_value: "24px",
+    },
+  });
+  assert.equal(prototype_style_path.result._ok, false);
+  assert.equal(prototype_style_path.result._reason, "forbidden_style_object_path");
+  assert.equal(({} as any)._style, undefined);
+  assert.equal(prototype_style_path.persisted_view, undefined);
+
+  const failed_partial_scaffold = await apply_view_edit_for_visibility_test({
+    view: {
+      _id: "main",
+      _type: "view",
+      _children: [
+        {
+          _id: "xgallery",
+          _type: "xgallery",
+          _item: {
+            _title: "$row.name",
+          },
+        },
+      ],
+    },
+    params: {
+      _app_id: "semantic-style-no-partial-scaffold-test",
+      _env: "default",
+      _view_id: "main",
+      _target_id: "xgallery",
+      _target_type: "xgallery",
+      _edit_action: "set-style",
+      _style_object_path: "_item._styles._title._style.invalid[0]",
+      _style_property: "font-size",
+      _style_value: "24px",
+    },
+  });
+  assert.equal(failed_partial_scaffold.result._ok, false);
+  assert.equal(failed_partial_scaffold.result._reason, "style_object_path_array_index_out_of_range");
+  assert.equal(failed_partial_scaffold.persisted_view, undefined);
+
+  const remove_absent_nested_style = await apply_view_edit_for_visibility_test({
+    view: {
+      _id: "main",
+      _type: "view",
+      _children: [
+        {
+          _id: "xgallery",
+          _type: "xgallery",
+          _item: {
+            _title: "$row.name",
+          },
+        },
+      ],
+    },
+    params: {
+      _app_id: "semantic-style-remove-absent-test",
+      _env: "default",
+      _view_id: "main",
+      _target_id: "xgallery",
+      _target_type: "xgallery",
+      _edit_action: "remove-style",
+      _style_object_path: "_item._styles._title._style",
+      _style_property: "font-size",
+    },
+  });
+  assert.equal(remove_absent_nested_style.result._ok, true);
+  assert.deepEqual(find_json_object_by_id(remove_absent_nested_style.persisted_view, "xgallery")?._item, {
+    _title: "$row.name",
+  });
+
+  const root_style = await apply_view_edit_for_visibility_test({
+    view: {
+      _id: "main",
+      _type: "view",
+      _children: [
+        {
+          _id: "plain-label",
+          _type: "label",
+          _text: "Plain",
+          _style: {
+            color: "#111827",
+          },
+        },
+      ],
+    },
+    params: {
+      _app_id: "root-style-unchanged-test",
+      _env: "default",
+      _view_id: "main",
+      _target_id: "plain-label",
+      _target_type: "label",
+      _edit_action: "set-style",
+      _style_property: "font-size",
+      _style_value: "24px",
+    },
+  });
+  assert.equal(root_style.result._ok, true);
+  assert.deepEqual(find_json_object_by_id(root_style.persisted_view, "plain-label")?._style, {
+    color: "#111827",
+    "font-size": "24px",
+  });
+
+  const remove_nested_style = await apply_view_edit_for_visibility_test({
+    view,
+    params: {
+      _app_id: "nested-remove-style-test",
+      _env: "default",
+      _view_id: "main",
+      _target_id: "compound-1",
+      _target_type: "compound-card",
+      _edit_action: "remove-style",
+      _style_object_path: "_title_style",
+      _style_property: "color",
+    },
+  });
+  assert.equal(remove_nested_style.result._ok, true);
+  assert.deepEqual(find_json_object_by_id(remove_nested_style.persisted_view, "compound-1")?._title_style, {
+    "font-size": "18px",
+  });
+
+  const invalid_path = await apply_view_edit_for_visibility_test({
+    view,
+    params: {
+      _app_id: "nested-invalid-path-test",
+      _env: "default",
+      _view_id: "main",
+      _target_id: "compound-1",
+      _target_type: "compound-card",
+      _edit_action: "set-property",
+      _property_path: "_title.._text",
+      _property_value: "Rejected",
+    },
+  });
+  assert.equal(invalid_path.result._ok, false);
+  assert.equal(invalid_path.result._reason, "invalid_property_path");
+
+  const prototype_path = await apply_view_edit_for_visibility_test({
+    view,
+    params: {
+      _app_id: "nested-prototype-path-test",
+      _env: "default",
+      _view_id: "main",
+      _target_id: "compound-1",
+      _target_type: "compound-card",
+      _edit_action: "set-property",
+      _property_path: "__proto__.polluted",
+      _property_value: true,
+    },
+  });
+  assert.equal(prototype_path.result._ok, false);
+  assert.equal(prototype_path.result._reason, "forbidden_property_path");
+  assert.equal(({} as any).polluted, undefined);
+
+  const top_level = await apply_view_edit_for_visibility_test({
+    view,
+    params: {
+      _app_id: "top-level-edit-test",
+      _env: "default",
+      _view_id: "main",
+      _target_id: "compound-1",
+      _target_type: "compound-card",
+      _edit_action: "set-property",
+      _property_name: "_text",
+      _property_value: "Updated owner",
+    },
+  });
+  assert.equal(top_level.result._ok, true);
+  assert.equal(find_json_object_by_id(top_level.persisted_view, "compound-1")?._text, "Updated owner");
+  assert.equal(top_level.result._mutation?._property_name, "_text");
+  assert.equal(top_level.result._mutation?._property_path, undefined);
+}
+
+async function assert_structured_view_edit_v1_adapter_contract(): Promise<void> {
+  const view = {
+    _id: "main",
+    _type: "view",
+    _children: [
+      {
+        _id: "container",
+        _type: "section",
+        _children: [
+          {
+            _id: "item-a",
+            _type: "label",
+            _text: "A",
+          },
+          {
+            _id: "item-b",
+            _type: "label",
+            _text: "B",
+          },
+        ],
+      },
+    ],
+  };
+
+  const set_styles = await apply_view_edit_for_visibility_test({
+    view,
+    params: {
+      _app_id: "v1-set-styles-contract",
+      _env: "default",
+      _view_id: "main",
+      _edit_action: "set-styles",
+      _target_id: "item-a",
+      _target_type: "label",
+      _styles: {
+        color: "#111827",
+        fontWeight: "700",
+      },
+    },
+  });
+  assert.equal(set_styles.result._ok, true, JSON.stringify(set_styles.result));
+  assert.equal(set_styles.result._mutation_action, "set-styles");
+  assert.deepEqual(find_json_object_by_id(set_styles.persisted_view, "item-a")?._style, {
+    color: "#111827",
+    "font-weight": "700",
+  });
+
+  const moved = await apply_view_edit_for_visibility_test({
+    view,
+    params: {
+      _app_id: "v1-move-object-contract",
+      _env: "default",
+      _view_id: "main",
+      _edit_action: "move-object",
+      _target_id: "item-a",
+      _target_type: "label",
+      _position: "after",
+      _destination_id: "item-b",
+      _destination_type: "label",
+    },
+  });
+  assert.equal(moved.result._ok, true, JSON.stringify(moved.result));
+  assert.equal(moved.result._mutation_action, "move-object");
+  assert.equal(moved.result._moved_id, "item-a");
+  assert.deepEqual(
+    find_json_object_by_id(moved.persisted_view, "container")?._children.map((child: any) => child._id),
+    ["item-b", "item-a"],
+  );
+
+  const removed = await apply_view_edit_for_visibility_test({
+    view,
+    params: {
+      _app_id: "v1-remove-object-contract",
+      _env: "default",
+      _view_id: "main",
+      _edit_action: "remove-object",
+      _target_id: "item-b",
+      _target_type: "label",
+    },
+  });
+  assert.equal(removed.result._ok, true, JSON.stringify(removed.result));
+  assert.equal(removed.result._mutation_action, "remove-object");
+  assert.equal(find_json_object_by_id(removed.persisted_view, "item-b"), null);
+
+  const target_not_found = await apply_view_edit_for_visibility_test({
+    view,
+    params: {
+      _app_id: "v1-target-not-found-contract",
+      _env: "default",
+      _view_id: "main",
+      _edit_action: "set-property",
+      _target_id: "missing-label",
+      _target_type: "label",
+      _property_name: "_text",
+      _property_value: "Missing",
+    },
+  });
+  assert.equal(target_not_found.result._ok, false);
+  assert.equal(target_not_found.result._reason, "target_not_found");
+  assert.equal(target_not_found.persisted_view, undefined);
+
+  const malformed_child = await apply_view_edit_for_visibility_test({
+    view,
+    params: {
+      _app_id: "v1-malformed-add-child-contract",
+      _env: "default",
+      _view_id: "main",
+      _edit_action: "add-child",
+      _target_id: "main",
+      _target_type: "view",
+      _child: "not-an-object",
+    },
+  });
+  assert.equal(malformed_child.result._ok, false);
+  assert.equal(malformed_child.result._error?._code, "E_XVIBE_APPLY_VIEW_EDIT_INVALID_REQUEST");
+  assert.equal(malformed_child.result._error?._details?._reason, "malformed_edit_request");
+  assert.equal(malformed_child.persisted_view, undefined);
 }
 
 function shopping_list_dashboard_alias_view(): any {
@@ -16577,6 +22133,7 @@ async function main(): Promise<void> {
   await assert_conversation_intent_routing_arbitration();
   await assert_suggest_data_feature_operation_contract();
   await assert_crud_execution_persists_requested_schema_fields();
+  await assert_data_feature_operation_contract();
   await assert_partial_crud_execution_refreshes_guide_progress();
   await assert_generated_crud_artifacts_follow_semantic_plan();
   await assert_guide_activation_lifecycle_boundary();
@@ -16592,6 +22149,11 @@ async function main(): Promise<void> {
   await assert_intent_engine_invalid_mutation_plan_result_guard();
   await assert_explicit_object_visibility_mutation_planning();
   await assert_explicit_object_visibility_apply_contract();
+  await assert_runtime_xui_types_preserve_package_palette_components();
+  await assert_scoped_runtime_skills_are_read_without_latest_fallback();
+  await assert_nested_structured_view_edit_contract();
+  await assert_structured_view_edit_v1_adapter_contract();
+  await assert_semantic_structured_view_edit_planning_v1();
   await assert_apply_view_edit_root_guard_contract();
   await assert_primary_presentation_replace_object_round_trip_apply_contract();
   await assert_starter_aware_guide_recommendation_matrix();
@@ -16625,6 +22187,14 @@ async function main(): Promise<void> {
   await assert_mutation_plan_shopping_list_replacement_executable();
   await assert_mutation_plan_non_shopping_fallback_is_generic();
   await assert_apply_generated_operation_validates_and_persists_view();
+  await assert_planner_version_phase1_contracts();
+  await assert_planner_version_survives_conversation_draft();
+  await assert_end_planning_persists_manual_lifecycle_and_bypasses_planner_v2();
+  await assert_planner_v2_semantic_interpreter_matrix();
+  await assert_planner_v2_confirmation_and_generation_handoff();
+  await assert_planner_v2_post_build_prompt_routing();
+  await assert_runtime_debug_repair_processor_contract();
+  await assert_planner_v2_tracker_generation_execution();
   assert_structural_validation_failures();
   await assert_shopping_list_pipeline_contract();
   await assert_task_list_pipeline_contract();

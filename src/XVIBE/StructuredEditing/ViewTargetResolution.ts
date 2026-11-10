@@ -9,6 +9,16 @@ export type XVibeViewTargetResolutionStrategy =
   | "normalized_text"
   | "text_type_id";
 
+export type XVibeViewTargetCandidate = {
+  _id?: string;
+  _type?: string;
+  _text?: string;
+  _label?: string;
+  _title?: string;
+  _subtitle?: string;
+  _path: string[];
+};
+
 export type XVibeViewTargetLocation = {
   object: XVibeJsonObject;
   parent?: XVibeJsonObject;
@@ -95,8 +105,10 @@ function view_node_visible_target_values(
     node.text,
     node.label,
     node.title,
+    node.subtitle,
     node._label,
     node._title,
+    node._subtitle,
   ];
 
   return values
@@ -214,6 +226,44 @@ function view_target_locations_for_details(
     .filter((id): id is string => Boolean(id));
 }
 
+function view_target_candidates_for_details(
+  locations: XVibeViewTargetLocation[],
+): XVibeViewTargetCandidate[] {
+  return locations
+    .slice(0, 10)
+    .map((location) => {
+      const node = location.object;
+      const candidate: XVibeViewTargetCandidate = {
+        _path: location.path,
+      };
+      if (typeof node._id === "string" && node._id.trim()) {
+        candidate._id = node._id.trim();
+      }
+      if (typeof node._type === "string" && node._type.trim()) {
+        candidate._type = node._type.trim();
+      }
+      if (typeof node._text === "string" && node._text.trim()) {
+        candidate._text = node._text.trim();
+      }
+      if (typeof node._label === "string" && node._label.trim()) {
+        candidate._label = node._label.trim();
+      } else if (typeof node.label === "string" && node.label.trim()) {
+        candidate._label = node.label.trim();
+      }
+      if (typeof node._title === "string" && node._title.trim()) {
+        candidate._title = node._title.trim();
+      } else if (typeof node.title === "string" && node.title.trim()) {
+        candidate._title = node.title.trim();
+      }
+      if (typeof node._subtitle === "string" && node._subtitle.trim()) {
+        candidate._subtitle = node._subtitle.trim();
+      } else if (typeof node.subtitle === "string" && node.subtitle.trim()) {
+        candidate._subtitle = node.subtitle.trim();
+      }
+      return candidate;
+    });
+}
+
 function view_target_identity_resolution(
   location: XVibeViewTargetLocation,
   strategy: XVibeViewTargetResolutionStrategy,
@@ -265,6 +315,7 @@ function resolve_unique_view_target_location(input: {
         ...(input._target_type ? { _target_type: input._target_type } : {}),
         _match_count: input._locations.length,
         _target_ids: view_target_locations_for_details(input._locations),
+        _candidates: view_target_candidates_for_details(input._locations),
         ...(input._details ?? {}),
       },
     };

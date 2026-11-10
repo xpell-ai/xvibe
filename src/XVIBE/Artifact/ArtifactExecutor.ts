@@ -1119,7 +1119,11 @@ function confirmed_field_names(input: {
     const matched = semantic_schema_field_match(name, schema_fields);
     if (matched) confirmed.add(matched);
   }
-  if (input._lifecycle_field && schema_fields.includes(input._lifecycle_field)) {
+  if (
+    plan_fields.length > 0 &&
+    input._lifecycle_field &&
+    schema_fields.includes(input._lifecycle_field)
+  ) {
     confirmed.add(input._lifecycle_field);
   }
   return confirmed.size > 0

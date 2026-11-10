@@ -9,6 +9,14 @@ import {
   validate_xvibe_initial_semantic_traits,
   type XVibeInitialSemanticTraits,
 } from "./InitialSemanticGrammar.js";
+import {
+  read_xvibe_explicit_planner_version,
+  type XVibePlannerVersion,
+} from "./InitialPlanningVersion.js";
+import type {
+  XVibePlannerV2CanonicalApplicationPlan,
+  XVibePlannerV2StarterCapabilityContract,
+} from "./PlannerV2Contracts.js";
 
 export const XVIBE_INITIAL_PLANNING_CONTRACT_VERSION = 1;
 
@@ -160,6 +168,7 @@ export type XVibeInitialPlanningMilestone = {
 export type XVibeInitialPlanningOutput = {
   _type: "project-plan";
   _contract_version: typeof XVIBE_INITIAL_PLANNING_CONTRACT_VERSION;
+  _planner_version?: XVibePlannerVersion;
   _selected_app_type: XVibeInitialPlanningSelectedAppType;
   _inferred_archetype: XVibeInitialPlanningArchetype;
   _scope: XVibeInitialPlanningScope;
@@ -180,6 +189,8 @@ export type XVibeInitialPlanningOutput = {
   _milestones: XVibeInitialPlanningMilestone[];
   _warnings: string[];
   _semantic_traits?: XVibeInitialSemanticTraits;
+  _canonical_application_plan?: XVibePlannerV2CanonicalApplicationPlan;
+  _starter_capability_contract?: XVibePlannerV2StarterCapabilityContract;
   _unanswered_required_question_ids?: string[];
   _stage?: "planning";
   _domain?: string;
@@ -692,11 +703,15 @@ export function create_xvibe_initial_planning_from_project_plan(input: {
   const warnings = to_string_array(draft._warnings);
   const semantic_traits =
     normalize_xvibe_initial_semantic_traits(draft._semantic_traits);
+  const planner_version = read_xvibe_explicit_planner_version(
+    draft._planner_version,
+  );
 
   return {
     ...clone_json(draft),
     _type: "project-plan",
     _contract_version: XVIBE_INITIAL_PLANNING_CONTRACT_VERSION,
+    ...(planner_version ? { _planner_version: planner_version } : {}),
     _selected_app_type: selected_app_type,
     _inferred_archetype: inferred_archetype,
     _scope: scope,

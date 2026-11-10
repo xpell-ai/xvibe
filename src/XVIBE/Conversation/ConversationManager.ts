@@ -18,6 +18,7 @@ import {
 } from "../ProjectPlanConfirmationArtifact.js";
 import { GuideRecommendationEngine } from "../Guide/GuideRecommendationEngine.js";
 import { RuntimeContextManager } from "../Runtime/RuntimeContextManager.js";
+import { read_xvibe_explicit_planner_version } from "../InitialPlanningVersion.js";
 
 const DEFAULT_ENV = "default";
 const XVIBE_INVALID_APP_ID = "E_XVIBE_INVALID_APP_ID";
@@ -1675,6 +1676,13 @@ function normalize_analyze_message_runtime_context(input: {
       XVIBE_INVALID_INTENT_REQUEST,
       "Invalid '_runtime_context': expected object",
     );
+  }
+
+  const planner_version = read_xvibe_explicit_planner_version(
+    input._runtime_context._planner_version,
+  );
+  if (planner_version) {
+    context._planner_version = planner_version;
   }
 
   const active_view_id =

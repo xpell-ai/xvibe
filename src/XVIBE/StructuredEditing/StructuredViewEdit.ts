@@ -183,9 +183,11 @@ export type StructuredViewEditIntent = XVibeJsonObject & {
   _old_class_name?: string;
   _new_class_name?: string;
   _style_property?: string;
+  _style_object_path?: string;
   _style_value?: string;
   _styles?: XVibeJsonObject;
   _property_name?: string;
+  _property_path?: string;
   _property_value?: unknown;
   _interaction_scope?: "_on" | "_once";
   _trigger?: string;
@@ -1478,6 +1480,10 @@ function read_or_synthesize_structured_child(params: XVibeJsonObject): XVibeJson
     return read_structured_child_value(params._child);
   }
 
+  if (Object.prototype.hasOwnProperty.call(params, "_child")) {
+    throw new Error("Invalid '_child': expected object");
+  }
+
   const component_type =
     read_structured_component_type(params._component_type) ?? "label";
   if (component_type !== "label") {
@@ -1939,10 +1945,20 @@ function build_structured_view_edit_task(input: {
     input.action === "update-property" ||
     input.action === "remove-property"
   ) {
-    const property_name =
-      read_required_string(input.params._property_name, "_property_name");
-    resolved_task._edit_property_name = property_name;
-    edit_intent._property_name = property_name;
+    const property_path =
+      typeof input.params._property_path === "string" && input.params._property_path.trim()
+        ? input.params._property_path.trim()
+        : "";
+    const property_name = property_path
+      ? ""
+      : read_required_string(input.params._property_name, "_property_name");
+    if (property_path) {
+      resolved_task._edit_property_path = property_path;
+      edit_intent._property_path = property_path;
+    } else {
+      resolved_task._edit_property_name = property_name;
+      edit_intent._property_name = property_name;
+    }
 
     if (input.action === "set-property" || input.action === "update-property") {
       const property_value =
@@ -1999,6 +2015,10 @@ function build_structured_view_edit_task(input: {
       read_required_string(input.params._style_property, "_style_property");
     resolved_task._edit_style_property = style_property;
     edit_intent._style_property = style_property;
+    if (typeof input.params._style_object_path === "string" && input.params._style_object_path.trim()) {
+      resolved_task._edit_style_object_path = input.params._style_object_path.trim();
+      edit_intent._style_object_path = input.params._style_object_path.trim();
+    }
 
     if (input.action === "set-style") {
       const style_value =
@@ -2126,7 +2146,7 @@ export class StructuredViewEdit {
             ? params._object_value
             : undefined;
       if (_xu.is_plain_object(xui_payload)) {
-        repairKnownUnsupportedXuiCompositions(xui_payload);
+        repairKnownUnsupportedXuiCompositions(xui_payload, xui_registry);
         const xui_type_issues =
           validateXuiObjectTreeTypes({
             _value: xui_payload,
@@ -2872,6 +2892,13 @@ export class StructuredViewEdit {
       }
 
       const message = error instanceof Error ? error.message : String(error);
+      const invalid_request =
+        /^Invalid /u.test(message) ||
+        /^Missing /u.test(message);
+      const error_code =
+        invalid_request
+          ? "E_XVIBE_APPLY_VIEW_EDIT_INVALID_REQUEST"
+          : "E_XVIBE_APPLY_VIEW_EDIT";
       _xlog.error("[xvibe] apply_view_edit failed", error);
       if (archive) {
         archive._result = {
@@ -2880,12 +2907,19 @@ export class StructuredViewEdit {
           _success: false,
           _deterministic: true,
           _error: {
-            _code: "E_XVIBE_APPLY_VIEW_EDIT",
+            _code: error_code,
             _message: message,
+            ...(invalid_request
+              ? { _details: { _reason: "malformed_edit_request" } }
+              : {}),
           },
         };
       }
-      return explicit_error("E_XVIBE_APPLY_VIEW_EDIT", message);
+      return explicit_error(
+        error_code,
+        message,
+        invalid_request ? { _reason: "malformed_edit_request" } : undefined,
+      );
     } finally {
       if (archive) {
         archive._duration_ms = Date.now() - archive_started_at;

@@ -3,6 +3,8 @@ import { _xu } from "@xpell/node-core";
 import { RunArchiveManager } from "../Archive/RunArchiveManager.js";
 import {
   normalize_xvibe_project_memory_semantic_generation_plan,
+  read_xvibe_planner_v2_generation_handoff_from_project_memory,
+  type XVibePlannerV2GenerationHandoff,
   type XVibeSemanticGenerationPlan,
 } from "../InitialPlanningGenerationHandoff.js";
 import type { XVibeJsonObject } from "../VibeOutputParser.js";
@@ -72,6 +74,7 @@ type GenerationManagerDeps = {
     app_id: string;
     env: string;
     semantic_generation_plan?: XVibeSemanticGenerationPlan;
+    planner_v2_generation_handoff?: XVibePlannerV2GenerationHandoff;
   }) => Promise<any>;
   _load_project_memory: (input: {
     _app_id: string;
@@ -145,6 +148,15 @@ function merge_runtime_skill_payloads(
   };
 }
 
+function clone_json_value(value: unknown): unknown {
+  if (value == null) return null;
+  try {
+    return JSON.parse(JSON.stringify(value));
+  } catch {
+    return null;
+  }
+}
+
 export class GenerationManager {
   private readonly runtime_skills_by_scope = new Map<string, any>();
   private latest_runtime_skills: any = null;
@@ -189,6 +201,21 @@ export class GenerationManager {
       this.runtime_skills_by_scope.get(scope)
       ?? this.latest_runtime_skills
     );
+  }
+
+  getScopedRuntimeSkillSnapshot(
+    app_id: string,
+    env?: string,
+    mode?: string,
+  ) {
+    const scope =
+      this.runtimeSkillScope(
+        app_id,
+        env,
+        mode,
+      );
+
+    return clone_json_value(this.runtime_skills_by_scope.get(scope));
   }
 
   refreshRuntimeSkillsAfterModuleCreation(
@@ -359,15 +386,33 @@ export class GenerationManager {
       const prompt = this.deps._resolve_prompt(params);
       const app_id = this.deps._read_optional_string(params._app_id, "_app_id");
       const env = this.deps._read_optional_string(params._env, "_env") ?? DEFAULT_ENV;
+      const project_memory = app_id
+        ? await this.deps._load_project_memory({
+          _app_id: app_id,
+          _env: env,
+        })
+        : undefined;
+      const planner_v2_generation =
+        read_xvibe_planner_v2_generation_handoff_from_project_memory(
+          project_memory,
+        );
+      if (planner_v2_generation && !planner_v2_generation._ok) {
+        return this.deps._explicit_error(
+          "E_XVIBE_CONFIRMED_PLAN_INVALID",
+          "Confirmed Planner V2 project plan is not ready for generation.",
+          {
+            _errors: planner_v2_generation._errors,
+          },
+        );
+      }
       const semantic_generation =
-        app_id
-          ? normalize_xvibe_project_memory_semantic_generation_plan(
-            await this.deps._load_project_memory({
-              _app_id: app_id,
-              _env: env,
-            }),
-          )
-          : undefined;
+        planner_v2_generation?._ok
+          ? undefined
+          : app_id
+            ? normalize_xvibe_project_memory_semantic_generation_plan(
+              project_memory,
+            )
+            : undefined;
       if (semantic_generation && !semantic_generation._ok) {
         return this.deps._explicit_error(
           "E_XVIBE_CONFIRMED_PLAN_INVALID",
@@ -377,8 +422,10 @@ export class GenerationManager {
           },
         );
       }
-      const plan = semantic_generation?._plan._app_plan ??
-        this.deps._planner.plan_app(prompt);
+      const plan = planner_v2_generation?._ok
+        ? planner_v2_generation._handoff._app_plan
+        : (semantic_generation?._plan._app_plan ??
+          this.deps._planner.plan_app(prompt));
 
       _xlog.log("[xvibe] app plan created", {
         _app_type: plan._app_type,
@@ -489,13 +536,32 @@ export class GenerationManager {
       const env =
         this.deps._read_optional_string(params._env, "_env") ?? DEFAULT_ENV;
       const generation_id = this.deps._read_optional_string(params._generation_id, "_generation_id");
-      const semantic_generation =
-        normalize_xvibe_project_memory_semantic_generation_plan(
-          await this.deps._load_project_memory({
+      const project_memory =
+        await this.deps._load_project_memory({
+          _app_id: app_id,
+          _env: env,
+        });
+      const planner_v2_generation =
+        read_xvibe_planner_v2_generation_handoff_from_project_memory(
+          project_memory,
+        );
+      if (planner_v2_generation && !planner_v2_generation._ok) {
+        return this.deps._explicit_error(
+          "E_XVIBE_CONFIRMED_PLAN_INVALID",
+          "Confirmed Planner V2 project plan is not ready for generation.",
+          {
             _app_id: app_id,
             _env: env,
-          }),
+            _errors: planner_v2_generation._errors,
+          },
         );
+      }
+      const semantic_generation =
+        planner_v2_generation?._ok
+          ? undefined
+          : normalize_xvibe_project_memory_semantic_generation_plan(
+            project_memory,
+          );
       if (semantic_generation && !semantic_generation._ok) {
         return this.deps._explicit_error(
           "E_XVIBE_CONFIRMED_PLAN_INVALID",
@@ -508,7 +574,11 @@ export class GenerationManager {
         );
       }
       const semantic_generation_plan = semantic_generation?._plan;
+      const planner_v2_generation_handoff = planner_v2_generation?._ok
+        ? planner_v2_generation._handoff
+        : undefined;
       const entry_view_id =
+        planner_v2_generation_handoff?._views[0]?._id ??
         semantic_generation_plan?._views[0]?._id ??
         "main";
 
@@ -568,10 +638,11 @@ export class GenerationManager {
         _env: env,
       });
 
-      let plan = semantic_generation_plan?._app_plan ??
+      let plan = planner_v2_generation_handoff?._app_plan ??
+        semantic_generation_plan?._app_plan ??
         this.deps._planner.plan_app(prompt);
       let view_scope_warnings: string[] = [];
-      if (!semantic_generation_plan) {
+      if (!semantic_generation_plan && !planner_v2_generation_handoff) {
         const app_view_scope_lock =
           this.deps._apply_view_scope_lock_to_app_plan({
             prompt,
@@ -606,11 +677,18 @@ export class GenerationManager {
         app_plan: plan,
         app_id,
         env,
+        ...(planner_v2_generation_handoff
+          ? { planner_v2_generation_handoff }
+          : {}),
         ...(semantic_generation_plan
           ? { semantic_generation_plan }
           : {}),
       });
-      if (resolved_task._artifact_type === "view" && !semantic_generation_plan) {
+      if (
+        resolved_task._artifact_type === "view" &&
+        !semantic_generation_plan &&
+        !planner_v2_generation_handoff
+      ) {
         const view_scope_lock =
           this.deps._apply_view_scope_lock({
             prompt,
@@ -635,7 +713,11 @@ export class GenerationManager {
           intent_plan,
         });
       intent_plan = module_ensure_result._intent_plan;
-      if (resolved_task._artifact_type === "view" && !semantic_generation_plan) {
+      if (
+        resolved_task._artifact_type === "view" &&
+        !semantic_generation_plan &&
+        !planner_v2_generation_handoff
+      ) {
         const view_scope_lock =
           this.deps._apply_view_scope_lock({
             prompt,
@@ -689,6 +771,9 @@ export class GenerationManager {
         _env: env,
         ...(semantic_generation_plan
           ? { _semantic_generation_plan: semantic_generation_plan }
+          : {}),
+        ...(planner_v2_generation_handoff
+          ? { _planner_v2_generation_handoff: planner_v2_generation_handoff }
           : {}),
         ...(generation_id ? { _generation_id: generation_id } : {}),
       });

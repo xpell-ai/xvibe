@@ -114,15 +114,15 @@
     "url": "git+https://github.com/xpell-ai/xvibe.git"
   },
   "dependencies": {
-    "@xpell/node-core": "^2.0.7"
+    "@xpell/node-core": "workspace:*"
   },
   "peerDependencies": {
-    "@xpell/core": "^2.0.7"
+    "@xpell/core": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^26.2.0",
     "typescript": "^7.0.2",
-    "@xpell/core": "^2.0.7"
+    "@xpell/core": "workspace:*"
   },
   "engines": {
     "node": ">=22.0.0"

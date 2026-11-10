@@ -536,7 +536,7 @@ function semantic_preflight_validate_add_child(input: {
   }
 
   const repaired_count =
-    repairKnownUnsupportedXuiCompositions(input.params._child);
+    repairKnownUnsupportedXuiCompositions(input.params._child, input.registry);
   if (repaired_count > 0) {
     input.normalized_fields.push("_child");
   }

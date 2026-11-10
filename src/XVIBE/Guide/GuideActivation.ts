@@ -5,6 +5,7 @@ import {
 import {
   normalize_xvibe_project_memory_semantic_generation_plan,
   read_xvibe_confirmed_initial_plan_from_project_memory,
+  read_xvibe_planner_v2_generation_handoff_from_project_memory,
 } from "../InitialPlanningGenerationHandoff.js";
 
 export const XVIBE_GUIDE_CONFIRMATION_REQUIRED_MESSAGE =
@@ -61,6 +62,26 @@ export function resolve_xvibe_guide_execution_state(
     return unavailable({
       _reason: "project_planning_not_confirmed",
       _stage: stage,
+    });
+  }
+
+  if (memory._confirmed_planner_version === "v2") {
+    const planner_v2_generation =
+      read_xvibe_planner_v2_generation_handoff_from_project_memory(memory);
+    if (planner_v2_generation?._ok) {
+      return {
+        _available: true,
+        _reason: "ready",
+        ...(stage ? { _stage: stage } : {}),
+      };
+    }
+    return unavailable({
+      _reason: "semantic_generation_plan_unavailable",
+      ...(stage ? { _stage: stage } : {}),
+      _blockers:
+        planner_v2_generation && !planner_v2_generation._ok
+          ? planner_v2_generation._errors
+          : ["planner_v2_generation_handoff_missing"],
     });
   }
 

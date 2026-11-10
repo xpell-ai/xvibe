@@ -36,10 +36,15 @@ import {
   type XVibeRuntimeContextInput,
 } from "./Runtime/RuntimeContextManager.js";
 import {
+  apply_runtime_flow_refresh_repair,
+  type XVibeRuntimeRepairArtifact,
+} from "./Runtime/RuntimeDebugRepair.js";
+import {
   canonicalizeSemanticViewEditParams,
   isStructuredViewEditAction,
   StructuredViewEdit,
 } from "./StructuredEditing/StructuredViewEdit.js";
+import { planSemanticViewEdit } from "./StructuredEditing/SemanticViewEditPlanner.js";
 import { resolveViewTarget } from "./StructuredEditing/ViewTargetResolution.js";
 import { ArtifactExecutor } from "./Artifact/ArtifactExecutor.js";
 import { resolve_semantic_flow_artifact_request } from "./Artifact/SemanticFlowActionResolver.js";
@@ -47,6 +52,7 @@ import {
   ExecutionGraphExecutor,
   type ExecutionGraphExecutionNodeResult,
 } from "./ExecutionGraph/ExecutionGraphExecutor.js";
+import { DataFeatureOperation } from "./DataFeature/DataFeatureOperation.js";
 import { GuideRecommendationEngine } from "./Guide/GuideRecommendationEngine.js";
 import {
   classify_guide_requirement,
@@ -124,15 +130,26 @@ import {
 } from "./InitialPlanningConfirmationReadiness.js";
 import {
   merge_xvibe_semantic_generation_plan_into_intent_plan,
+  merge_xvibe_planner_v2_generation_handoff_into_intent_plan,
+  normalize_xvibe_confirmed_v2_plan_for_generation,
   normalize_xvibe_confirmed_initial_plan_for_generation,
   normalize_xvibe_project_memory_semantic_generation_plan,
+  planner_v2_generation_handoff_prompt_lines,
+  read_xvibe_planner_v2_generation_handoff_from_project_memory,
   semantic_generation_plan_prompt_lines,
+  type XVibePlannerV2GenerationHandoff,
   type XVibeSemanticGenerationPlan,
 } from "./InitialPlanningGenerationHandoff.js";
+import {
+  create_xvibe_planner_v2_confirmed_application_plan_snapshot,
+  validate_xvibe_planner_v2_confirmation_project_plan,
+} from "./PlannerV2Confirmation.js";
+import { PlannerV2GenerationAdapter } from "./PlannerV2GenerationAdapter.js";
 import {
   create_xvibe_confirmed_project_memory_snapshot,
   create_xvibe_project_plan_confirmation_artifact_result,
 } from "./ProjectPlanConfirmationArtifact.js";
+import { read_xvibe_explicit_planner_version } from "./InitialPlanningVersion.js";
 import {
   build_data_feature_suggestion_prompt,
   normalize_data_feature_suggestion_output,
@@ -533,9 +550,11 @@ type XVibeViewEditIntent = XVibeJsonObject & {
   _old_class_name?: string;
   _new_class_name?: string;
   _style_property?: string;
+  _style_object_path?: string;
   _style_value?: string;
   _styles?: XVibeJsonObject;
   _property_name?: string;
+  _property_path?: string;
   _property_value?: unknown;
   _interaction_scope?: XVibeInteractionScope;
   _trigger?: string;
@@ -568,6 +587,8 @@ type XVibeDeterministicViewEditEligibility = {
   _target_path?: string[];
   _field?: "_text";
   _property_name?: string;
+  _property_path?: string;
+  _style_object_path?: string;
   _reason: string;
   _details?: unknown;
 };
@@ -591,11 +612,13 @@ type XVibeDeterministicViewEditResult = {
     _previous_class?: string;
     _next_class?: string;
     _style_property?: string;
+    _style_object_path?: string;
     _styles_applied?: XVibeJsonObject;
     _previous_styles?: XVibeJsonObject;
     _previous_value?: unknown;
     _next_value?: unknown;
     _property_name?: string;
+    _property_path?: string;
     _interaction_scope?: XVibeInteractionScope;
     _trigger?: string;
     _handler_removed?: boolean;
@@ -3925,11 +3948,24 @@ function project_plan_memory_patch(input: {
     : Array.isArray(input._draft._proposed_modules)
       ? input._draft._proposed_modules
       : [];
+  const planner_version = read_xvibe_explicit_planner_version(
+    input._draft._planner_version,
+  );
+  const confirmed_v2_plan =
+    planner_version === "v2"
+      ? create_xvibe_planner_v2_confirmed_application_plan_snapshot(input._draft)
+      : undefined;
   const semantic_generation =
-    normalize_xvibe_confirmed_initial_plan_for_generation(input._draft);
+    planner_version === "v2"
+      ? undefined
+      : normalize_xvibe_confirmed_initial_plan_for_generation(input._draft);
+  const planner_v2_generation_handoff =
+    confirmed_v2_plan?._ok
+      ? normalize_xvibe_confirmed_v2_plan_for_generation(confirmed_v2_plan._plan)
+      : undefined;
   const milestones = normalize_project_plan_milestones(
     input._draft._milestones,
-    semantic_generation._ok ? semantic_generation._plan : undefined,
+    semantic_generation?._ok ? semantic_generation._plan : undefined,
   );
   const first_focus =
     typeof milestones[0]?._title === "string"
@@ -3942,6 +3978,13 @@ function project_plan_memory_patch(input: {
     ...(typeof input._draft._summary === "string"
       ? { _summary: input._draft._summary }
       : {}),
+    ...(planner_version
+      ? {
+        _planner_version: planner_version,
+        _initial_planner_version: planner_version,
+        _confirmed_planner_version: planner_version,
+      }
+      : {}),
     _decisions: project_plan_decisions(input),
     _proposed: {
       _entities: clone_json(proposed_entities),
@@ -3950,12 +3993,167 @@ function project_plan_memory_patch(input: {
       _server_modules: clone_json(proposed_modules),
     },
     _confirmed_initial_plan: clone_json(input._draft),
-    ...(semantic_generation._ok
+    ...(confirmed_v2_plan?._ok
+      ? {
+        _confirmed_application_plan_v2: clone_json(
+          confirmed_v2_plan._plan,
+        ),
+      }
+      : {}),
+    ...(planner_v2_generation_handoff?._ok
+      ? {
+        _planner_v2_generation_handoff:
+          planner_v2_generation_handoff._handoff,
+      }
+      : {}),
+    ...(semantic_generation?._ok
       ? { _semantic_generation_plan: semantic_generation._plan }
       : {}),
     _milestones: milestones,
     _current_focus: first_focus,
   };
+}
+
+function project_plan_reference_memory_patch(input: {
+  _draft: XVibeJsonObject;
+  _lifecycle: XVibeJsonObject;
+}): XVibeJsonObject {
+  const proposed = _xu.is_plain_object(input._draft._proposed)
+    ? input._draft._proposed
+    : {};
+  const proposed_entities = Array.isArray(proposed._entities)
+    ? proposed._entities
+    : Array.isArray(input._draft._proposed_entities)
+      ? input._draft._proposed_entities
+      : [];
+  const proposed_views = Array.isArray(proposed._views)
+    ? proposed._views
+    : Array.isArray(input._draft._proposed_views)
+      ? input._draft._proposed_views
+      : [];
+  const proposed_flows = Array.isArray(proposed._flows)
+    ? proposed._flows
+    : Array.isArray(input._draft._proposed_flows)
+      ? input._draft._proposed_flows
+      : [];
+  const proposed_modules = Array.isArray(proposed._server_modules)
+    ? proposed._server_modules
+    : Array.isArray(input._draft._proposed_modules)
+      ? input._draft._proposed_modules
+      : [];
+  const planner_version = read_xvibe_explicit_planner_version(
+    input._draft._planner_version,
+  );
+  const questions = Array.isArray(input._draft._questions)
+    ? input._draft._questions.filter((question): question is XVibeJsonObject =>
+      _xu.is_plain_object(question)
+    )
+    : [];
+
+  return {
+    _stage: "completed",
+    _goal: input._draft._goal,
+    ...(typeof input._draft._summary === "string"
+      ? { _summary: input._draft._summary }
+      : {}),
+    ...(planner_version
+      ? {
+        _planner_version: planner_version,
+        _initial_planner_version: planner_version,
+      }
+      : {}),
+    _decisions: project_plan_decisions({
+      _draft: input._draft,
+      _questions: questions,
+    }),
+    _proposed: {
+      _entities: clone_json(proposed_entities),
+      _views: clone_json(proposed_views),
+      _flows: clone_json(proposed_flows),
+      _server_modules: clone_json(proposed_modules),
+    },
+    _initial_planning_lifecycle: clone_json(input._lifecycle),
+  };
+}
+
+function project_plan_manual_lifecycle(draft: XVibeJsonObject): XVibeJsonObject {
+  const planning_status =
+    typeof draft._planning_status === "string" && draft._planning_status.trim()
+      ? draft._planning_status.trim()
+      : typeof draft._status === "string" && draft._status.trim()
+        ? draft._status.trim()
+        : "draft";
+  return {
+    _status: "completed",
+    _phase: "manual",
+    _planning_status: planning_status,
+    _project_stage: "completed",
+    _plan_ready: false,
+    _confirmed: false,
+    _guide_available: false,
+    _executable_guide_actions_available: false,
+  };
+}
+
+function project_plan_active_lifecycle(draft: XVibeJsonObject): XVibeJsonObject {
+  const ready =
+    draft._ready === true ||
+    draft._planning_status === "complete" ||
+    draft._planning_status === "ready-for-confirmation";
+  const planning_status =
+    typeof draft._planning_status === "string" && draft._planning_status.trim()
+      ? draft._planning_status.trim()
+      : typeof draft._status === "string" && draft._status.trim()
+        ? draft._status.trim()
+        : "draft";
+  return {
+    _status: "planning",
+    _phase: ready ? "ready-for-confirmation" : "collecting-decisions",
+    _planning_status: planning_status,
+    _project_stage: "planning",
+    _plan_ready: ready,
+    _confirmed: false,
+    _guide_available: false,
+    _executable_guide_actions_available: false,
+  };
+}
+
+function project_plan_with_lifecycle(input: {
+  _draft: XVibeJsonObject;
+  _lifecycle: XVibeJsonObject;
+  _manual: boolean;
+}): XVibeJsonObject {
+  const metadata = _xu.is_plain_object(input._draft._metadata)
+    ? input._draft._metadata
+    : {};
+  const result: XVibeJsonObject = {
+    ...clone_json(input._draft),
+    _runtime_lifecycle: clone_json(input._lifecycle),
+    _lifecycle_status: input._lifecycle._status,
+    _lifecycle_phase: input._lifecycle._phase,
+    _metadata: {
+      ...clone_json(metadata),
+      _planning_lifecycle_status: input._lifecycle._status,
+      _planning_lifecycle_phase: input._lifecycle._phase,
+      _planning_ended_manually: input._manual,
+      ...(input._manual ? { _planning_ended_at: _xu.to_iso_now() } : {}),
+    },
+  };
+
+  if (input._manual) {
+    result._status = "manual";
+    result._current_question = null;
+  } else {
+    if (result._status === "manual") {
+      result._status =
+        typeof input._lifecycle._planning_status === "string"
+          ? input._lifecycle._planning_status
+          : "draft";
+    }
+    delete result._manual_planning;
+  }
+
+  return result;
 }
 
 function guide_recommendation_cache_key(input: {
@@ -7209,6 +7407,22 @@ function first_duplicate_child_declared_id(child: XVibeJsonObject): string | und
   return undefined;
 }
 
+function first_existing_child_declared_id_collision(input: {
+  _current_view: unknown;
+  _child: XVibeJsonObject;
+}): string | undefined {
+  const declared_ids =
+    collect_child_declared_ids({ _child: input._child });
+  if (declared_ids.length === 0) return undefined;
+
+  const existing_ids = new Set(
+    collect_view_nodes(input._current_view)
+      .map((node) => typeof node._id === "string" ? node._id.trim() : "")
+      .filter((id) => id.length > 0),
+  );
+  return declared_ids.find((id) => existing_ids.has(id));
+}
+
 function normalize_added_child_ids(input: {
   _child: XVibeJsonObject;
   _used_ids: Set<string>;
@@ -7900,6 +8114,380 @@ function deterministic_set_property_eligibility(input: {
   };
 }
 
+type XVibeDeterministicPathToken = {
+  _key: string;
+  _index?: number;
+};
+
+const XVIBE_DETERMINISTIC_FORBIDDEN_PATH_KEYS = new Set([
+  "__proto__",
+  "prototype",
+  "constructor",
+]);
+
+function deterministic_parse_property_path(value: unknown): (
+  | { _ok: true; _path: string; _tokens: XVibeDeterministicPathToken[] }
+  | { _ok: false; _reason: string; _details: XVibeJsonObject }
+) {
+  const path = typeof value === "string" ? value.trim() : "";
+  if (!path) {
+    return {
+      _ok: false,
+      _reason: "missing_property_path",
+      _details: { _property_path: path },
+    };
+  }
+
+  if (path.startsWith(".") || path.endsWith(".") || path.includes("..")) {
+    return {
+      _ok: false,
+      _reason: "invalid_property_path",
+      _details: { _property_path: path },
+    };
+  }
+
+  const token_pattern = /([A-Za-z_$][A-Za-z0-9_$-]*)(?:\[(\d+)\])?/g;
+  const tokens: XVibeDeterministicPathToken[] = [];
+  let offset = 0;
+
+  for (const match of path.matchAll(token_pattern)) {
+    if (match.index !== offset) {
+      return {
+        _ok: false,
+        _reason: "invalid_property_path",
+        _details: { _property_path: path },
+      };
+    }
+
+    const key = match[1];
+    if (XVIBE_DETERMINISTIC_FORBIDDEN_PATH_KEYS.has(key)) {
+      return {
+        _ok: false,
+        _reason: "forbidden_property_path",
+        _details: { _property_path: path, _property_key: key },
+      };
+    }
+
+    if (XVIBE_DETERMINISTIC_BLOCKED_PROPERTY_NAMES.has(key)) {
+      return {
+        _ok: false,
+        _reason: "unsupported_property_path",
+        _details: { _property_path: path, _property_key: key },
+      };
+    }
+
+    tokens.push({
+      _key: key,
+      ...(match[2] !== undefined ? { _index: Number(match[2]) } : {}),
+    });
+    offset += match[0].length;
+    if (offset < path.length) {
+      if (path[offset] !== ".") {
+        return {
+          _ok: false,
+          _reason: "invalid_property_path",
+          _details: { _property_path: path },
+        };
+      }
+      offset += 1;
+    }
+  }
+
+  if (offset !== path.length || tokens.length === 0) {
+    return {
+      _ok: false,
+      _reason: "invalid_property_path",
+      _details: { _property_path: path },
+    };
+  }
+
+  return { _ok: true, _path: path, _tokens: tokens };
+}
+
+function deterministic_resolve_path_parent(input: {
+  _target_node: XVibeJsonObject;
+  _tokens: XVibeDeterministicPathToken[];
+  _path: string;
+  _create_missing_objects?: boolean;
+  _missing_ok?: boolean;
+}): (
+  | { _ok: true; _parent: XVibeJsonObject; _leaf: XVibeDeterministicPathToken; _materializations?: Array<{ _parent: XVibeJsonObject; _key: string; _value: XVibeJsonObject }> }
+  | { _ok: false; _reason: string; _details: XVibeJsonObject }
+) {
+  let current: unknown = input._target_node;
+  const materializations: Array<{ _parent: XVibeJsonObject; _key: string; _value: XVibeJsonObject }> = [];
+  for (let index = 0; index < input._tokens.length - 1; index += 1) {
+    const token = input._tokens[index];
+    if (!_xu.is_plain_object(current)) {
+      return {
+        _ok: false,
+        _reason: "property_path_parent_not_object",
+        _details: { _property_path: input._path, _property_key: token._key },
+      };
+    }
+
+    const parent = current as XVibeJsonObject;
+    const has_key = Object.prototype.hasOwnProperty.call(parent, token._key);
+    current = parent[token._key];
+    if (token._index !== undefined) {
+      if (!Array.isArray(current) || token._index < 0 || token._index >= current.length) {
+        return {
+          _ok: false,
+          _reason: "property_path_array_index_out_of_range",
+          _details: {
+            _property_path: input._path,
+            _property_key: token._key,
+            _array_index: token._index,
+          },
+        };
+      }
+      current = current[token._index];
+      continue;
+    }
+
+    if (!has_key) {
+      if (!input._create_missing_objects) {
+        return {
+          _ok: false,
+          _reason: input._missing_ok ? "property_path_missing_parent" : "property_path_parent_not_object",
+          _details: { _property_path: input._path, _property_key: token._key },
+        };
+      }
+
+      const next_container: XVibeJsonObject = {};
+      materializations.push({
+        _parent: parent,
+        _key: token._key,
+        _value: next_container,
+      });
+      current = next_container;
+      continue;
+    }
+
+    if (!_xu.is_plain_object(current)) {
+      return {
+        _ok: false,
+        _reason: "property_path_parent_not_object",
+        _details: { _property_path: input._path, _property_key: token._key },
+      };
+    }
+  }
+
+  if (!_xu.is_plain_object(current)) {
+    return {
+      _ok: false,
+      _reason: "property_path_parent_not_object",
+      _details: { _property_path: input._path },
+    };
+  }
+
+  return {
+    _ok: true,
+    _parent: current as XVibeJsonObject,
+    _leaf: input._tokens[input._tokens.length - 1],
+    ...(materializations.length > 0 ? { _materializations: materializations } : {}),
+  };
+}
+
+function deterministic_nested_property_value(
+  parent: XVibeJsonObject,
+  leaf: XVibeDeterministicPathToken,
+): unknown {
+  if (leaf._index === undefined) return parent[leaf._key];
+  const value = parent[leaf._key];
+  return Array.isArray(value) ? value[leaf._index] : undefined;
+}
+
+function deterministic_set_nested_property_value(input: {
+  _parent: XVibeJsonObject;
+  _leaf: XVibeDeterministicPathToken;
+  _value: unknown;
+  _path: string;
+}): (
+  | { _ok: true }
+  | { _ok: false; _reason: string; _details: XVibeJsonObject }
+) {
+  if (input._leaf._index !== undefined) {
+    const value = input._parent[input._leaf._key];
+    if (!Array.isArray(value) || input._leaf._index < 0 || input._leaf._index >= value.length) {
+      return {
+        _ok: false,
+        _reason: "property_path_array_index_out_of_range",
+        _details: {
+          _property_path: input._path,
+          _property_key: input._leaf._key,
+          _array_index: input._leaf._index,
+        },
+      };
+    }
+    value[input._leaf._index] = input._value;
+    return { _ok: true };
+  }
+
+  input._parent[input._leaf._key] = input._value;
+  return { _ok: true };
+}
+
+function deterministic_remove_nested_property_value(input: {
+  _parent: XVibeJsonObject;
+  _leaf: XVibeDeterministicPathToken;
+  _path: string;
+}): (
+  | { _ok: true }
+  | { _ok: false; _reason: string; _details: XVibeJsonObject }
+) {
+  if (input._leaf._index !== undefined) {
+    const value = input._parent[input._leaf._key];
+    if (!Array.isArray(value) || input._leaf._index < 0 || input._leaf._index >= value.length) {
+      return {
+        _ok: false,
+        _reason: "property_path_array_index_out_of_range",
+        _details: {
+          _property_path: input._path,
+          _property_key: input._leaf._key,
+          _array_index: input._leaf._index,
+        },
+      };
+    }
+    value.splice(input._leaf._index, 1);
+    return { _ok: true };
+  }
+
+  delete input._parent[input._leaf._key];
+  return { _ok: true };
+}
+
+function deterministic_resolve_nested_style_object(input: {
+  _target_node: XVibeJsonObject;
+  _style_object_path: string;
+  _create: boolean;
+  _missing_ok?: boolean;
+}): (
+  | { _ok: true; _style_object: XVibeJsonObject; _parent?: XVibeJsonObject; _leaf?: XVibeDeterministicPathToken; _path: string; _missing?: boolean }
+  | { _ok: false; _reason: string; _details?: XVibeJsonObject }
+) {
+  const style_path = input._style_object_path.trim() || "_style";
+  const parsed = deterministic_parse_property_path(style_path);
+  if (!parsed._ok) {
+    return {
+      _ok: false,
+      _reason: parsed._reason === "missing_property_path"
+        ? "missing_style_object_path"
+        : parsed._reason.replace("property_path", "style_object_path"),
+      _details: {
+        ...parsed._details,
+        _style_object_path: style_path,
+      },
+    };
+  }
+
+  const resolved = deterministic_resolve_path_parent({
+    _target_node: input._target_node,
+    _tokens: parsed._tokens,
+    _path: parsed._path,
+    _create_missing_objects: input._create,
+    _missing_ok: input._missing_ok,
+  });
+  if (!resolved._ok) {
+    if (input._missing_ok && resolved._reason === "property_path_missing_parent") {
+      return {
+        _ok: true,
+        _style_object: {},
+        _path: parsed._path,
+        _missing: true,
+      };
+    }
+
+    return {
+      _ok: false,
+      _reason: resolved._reason.replace("property_path", "style_object_path"),
+      _details: {
+        ...resolved._details,
+        _style_object_path: style_path,
+      },
+    };
+  }
+
+  const existing = deterministic_nested_property_value(resolved._parent, resolved._leaf);
+  const leaf_exists = Object.prototype.hasOwnProperty.call(resolved._parent, resolved._leaf._key);
+  if (resolved._leaf._index !== undefined) {
+    const indexed_value = resolved._parent[resolved._leaf._key];
+    if (
+      !Array.isArray(indexed_value) ||
+      resolved._leaf._index < 0 ||
+      resolved._leaf._index >= indexed_value.length
+    ) {
+      return {
+        _ok: false,
+        _reason: "style_object_path_array_index_out_of_range",
+        _details: {
+          _style_object_path: style_path,
+          _property_key: resolved._leaf._key,
+          _array_index: resolved._leaf._index,
+        },
+      };
+    }
+  }
+
+  if (_xu.is_plain_object(existing)) {
+    for (const materialization of resolved._materializations ?? []) {
+      materialization._parent[materialization._key] = materialization._value;
+    }
+
+    return {
+      _ok: true,
+      _style_object: existing as XVibeJsonObject,
+      _parent: resolved._parent,
+      _leaf: resolved._leaf,
+      _path: parsed._path,
+    };
+  }
+
+  if (leaf_exists && !_xu.is_plain_object(existing)) {
+    return {
+      _ok: false,
+      _reason: "style_object_path_not_object",
+      _details: {
+        _style_object_path: style_path,
+      },
+    };
+  }
+
+  if (!input._create) {
+    return {
+      _ok: true,
+      _style_object: {},
+      _parent: resolved._parent,
+      _leaf: resolved._leaf,
+      _path: parsed._path,
+      _missing: true,
+    };
+  }
+
+  const next_style_object: XVibeJsonObject = {};
+  for (const materialization of resolved._materializations ?? []) {
+    materialization._parent[materialization._key] = materialization._value;
+  }
+
+  const set_result = deterministic_set_nested_property_value({
+    _parent: resolved._parent,
+    _leaf: resolved._leaf,
+    _value: next_style_object,
+    _path: parsed._path,
+  });
+  if (!set_result._ok) {
+    return set_result;
+  }
+
+  return {
+    _ok: true,
+    _style_object: next_style_object,
+    _parent: resolved._parent,
+    _leaf: resolved._leaf,
+    _path: parsed._path,
+  };
+}
+
 function find_first_style_sheet_node(current_view: unknown): XVibeJsonObject | undefined {
   return collect_view_nodes(current_view)
     .find((node) => node._type === "style-sheet");
@@ -8315,6 +8903,24 @@ export function can_apply_deterministic_view_edit(input: {
       return { _eligible: false, _reason: "missing_style_value" };
     }
 
+    const style_object_path =
+      typeof resolved_task._edit_style_object_path === "string"
+        ? resolved_task._edit_style_object_path.trim()
+        : "";
+    if (style_object_path) {
+      const parsed_style_path = deterministic_parse_property_path(style_object_path);
+      if (!parsed_style_path._ok) {
+        return {
+          _eligible: false,
+          _reason: parsed_style_path._reason.replace("property_path", "style_object_path"),
+          _details: {
+            ...parsed_style_path._details,
+            _style_object_path: style_object_path,
+          },
+        };
+      }
+    }
+
     const target_resolution =
       resolve_deterministic_view_edit_target({
         _current_view: input._current_view,
@@ -8338,9 +8944,11 @@ export function can_apply_deterministic_view_edit(input: {
       _eligible: true,
       _action: resolved_task._edit_action,
       _target_id: target_resolution._target_id,
+      ...(style_object_path ? { _style_object_path: style_object_path } : {}),
       _reason: target_resolution._reason,
       _details: {
         _resolved_by: target_resolution._resolved_by,
+        ...(style_object_path ? { _style_object_path: style_object_path } : {}),
       },
     };
   }
@@ -8413,12 +9021,16 @@ export function can_apply_deterministic_view_edit(input: {
     is_set_property_action ||
     resolved_task._edit_action === "remove-property"
   ) {
+    const property_path =
+      typeof resolved_task._edit_property_path === "string"
+        ? resolved_task._edit_property_path.trim()
+        : "";
     const property_name =
       typeof resolved_task._edit_property_name === "string"
         ? resolved_task._edit_property_name.trim()
         : "";
 
-    if (!property_name) {
+    if (!property_name && !property_path) {
       return { _eligible: false, _reason: "missing_property_name" };
     }
 
@@ -8427,6 +9039,17 @@ export function can_apply_deterministic_view_edit(input: {
       resolved_task._edit_property_value === undefined
     ) {
       return { _eligible: false, _reason: "missing_property_value" };
+    }
+
+    const parsed_property_path = property_path
+      ? deterministic_parse_property_path(property_path)
+      : null;
+    if (parsed_property_path && !parsed_property_path._ok) {
+      return {
+        _eligible: false,
+        _reason: parsed_property_path._reason,
+        _details: parsed_property_path._details,
+      };
     }
 
     const target_resolution =
@@ -8464,6 +9087,35 @@ export function can_apply_deterministic_view_edit(input: {
       deterministic_reason_from_view_target_strategy(
         target_resolution.resolution_strategy,
       );
+    if (parsed_property_path?._ok) {
+      const resolved_parent = deterministic_resolve_path_parent({
+        _target_node: target_resolution.object,
+        _tokens: parsed_property_path._tokens,
+        _path: parsed_property_path._path,
+      });
+      if (!resolved_parent._ok) {
+        return {
+          _eligible: false,
+          _reason: resolved_parent._reason,
+          _details: resolved_parent._details,
+        };
+      }
+
+      return {
+        _eligible: true,
+        _action: is_set_property_action ? "set-property" : "remove-property",
+        _target_id: resolved_target_id,
+        _target_path: target_resolution.path,
+        _property_path: parsed_property_path._path,
+        _reason: resolved_reason,
+        _details: {
+          _resolved_by: resolved_by,
+          _resolution_strategy: target_resolution.resolution_strategy,
+          _property_path: parsed_property_path._path,
+        },
+      };
+    }
+
     const normalized_property_name =
       deterministic_normalize_property_name_for_target(
         target_resolution.object,
@@ -9116,7 +9768,29 @@ export function can_apply_deterministic_view_edit(input: {
         _eligible: false,
         _reason: "duplicate_child_id",
         _details: {
-        _id: duplicate_child_id,
+          _id: duplicate_child_id,
+        },
+      };
+    }
+
+    const existing_identical_child =
+      existing_identical_child_by_id({
+        _parent: target_node,
+        _child: child_value,
+      });
+    const existing_child_id_collision =
+      existing_identical_child
+        ? undefined
+        : first_existing_child_declared_id_collision({
+          _current_view: input._current_view,
+          _child: child_value,
+        });
+    if (existing_child_id_collision) {
+      return {
+        _eligible: false,
+        _reason: "duplicate_id",
+        _details: {
+          _id: existing_child_id_collision,
         },
       };
     }
@@ -10566,6 +11240,21 @@ export function apply_deterministic_view_edit(input: {
       };
     }
 
+    const existing_child_id_collision =
+      first_existing_child_declared_id_collision({
+        _current_view: next_view,
+        _child: child_value,
+      });
+    if (existing_child_id_collision) {
+      return {
+        _ok: false,
+        _reason: "duplicate_id",
+        _details: {
+          _id: existing_child_id_collision,
+        },
+      };
+    }
+
     const used_ids = new Set(
       collect_view_nodes(next_view)
         .map((node) => typeof node._id === "string" ? node._id.trim() : "")
@@ -11230,6 +11919,88 @@ export function apply_deterministic_view_edit(input: {
         : typeof input._resolved_task._edit_property_name === "string"
           ? input._resolved_task._edit_property_name.trim()
           : "";
+    const property_path =
+      typeof eligibility._property_path === "string" && eligibility._property_path.trim()
+        ? eligibility._property_path.trim()
+        : typeof input._resolved_task._edit_property_path === "string"
+          ? input._resolved_task._edit_property_path.trim()
+          : "";
+    if (property_path) {
+      const parsed_path = deterministic_parse_property_path(property_path);
+      if (!parsed_path._ok) {
+        return {
+          _ok: false,
+          _reason: parsed_path._reason,
+          _details: parsed_path._details,
+        };
+      }
+
+      const resolved_parent = deterministic_resolve_path_parent({
+        _target_node: target_node,
+        _tokens: parsed_path._tokens,
+        _path: parsed_path._path,
+      });
+      if (!resolved_parent._ok) {
+        return {
+          _ok: false,
+          _reason: resolved_parent._reason,
+          _details: resolved_parent._details,
+        };
+      }
+
+      const previous_value =
+        deterministic_nested_property_value(resolved_parent._parent, resolved_parent._leaf);
+
+      if (eligibility._action === "set-property") {
+        if (input._resolved_task._edit_property_value === undefined) {
+          return { _ok: false, _reason: "missing_property_value" };
+        }
+
+        const next_value = input._resolved_task._edit_property_value;
+        const set_result = deterministic_set_nested_property_value({
+          _parent: resolved_parent._parent,
+          _leaf: resolved_parent._leaf,
+          _value: next_value,
+          _path: parsed_path._path,
+        });
+        if (!set_result._ok) return set_result;
+
+        return {
+          _ok: true,
+          _view: next_view,
+          _mutation: {
+            _type: "deterministic-view-edit",
+            _action: "set-property",
+            _target_id: eligibility._target_id,
+            _resolved_by: deterministic_resolved_by_from_eligibility(eligibility),
+            _property_path: parsed_path._path,
+            ...(previous_value !== undefined ? { _previous_value: previous_value } : {}),
+            _next_value: next_value,
+          },
+        };
+      }
+
+      const remove_result = deterministic_remove_nested_property_value({
+        _parent: resolved_parent._parent,
+        _leaf: resolved_parent._leaf,
+        _path: parsed_path._path,
+      });
+      if (!remove_result._ok) return remove_result;
+
+      return {
+        _ok: true,
+        _view: next_view,
+        _mutation: {
+          _type: "deterministic-view-edit",
+          _action: "remove-property",
+          _target_id: eligibility._target_id,
+          _resolved_by: deterministic_resolved_by_from_eligibility(eligibility),
+          _property_path: parsed_path._path,
+          ...(previous_value !== undefined ? { _previous_value: previous_value } : {}),
+        },
+      };
+    }
+
     if (!property_name) {
       return { _ok: false, _reason: "missing_property_name" };
     }
@@ -11422,6 +12193,12 @@ export function apply_deterministic_view_edit(input: {
       typeof input._resolved_task._edit_style_value === "string"
         ? input._resolved_task._edit_style_value.trim()
         : "";
+    const style_object_path =
+      typeof eligibility._style_object_path === "string" && eligibility._style_object_path.trim()
+        ? eligibility._style_object_path.trim()
+        : typeof input._resolved_task._edit_style_object_path === "string"
+          ? input._resolved_task._edit_style_object_path.trim()
+          : "";
     if (!style_property) {
       return { _ok: false, _reason: "missing_style_property" };
     }
@@ -11430,13 +12207,31 @@ export function apply_deterministic_view_edit(input: {
       return { _ok: false, _reason: "missing_style_value" };
     }
 
+    const nested_style = style_object_path
+      ? deterministic_resolve_nested_style_object({
+        _target_node: target_node,
+        _style_object_path: style_object_path,
+        _create: eligibility._action === "set-style",
+        _missing_ok: eligibility._action === "remove-style",
+      })
+      : null;
+    if (nested_style && !nested_style._ok) {
+      return {
+        _ok: false,
+        _reason: nested_style._reason,
+        ...(nested_style._details !== undefined ? { _details: nested_style._details } : {}),
+      };
+    }
+
     const style_object =
-      deterministic_style_object(target_node._style);
+      nested_style?._ok
+        ? nested_style._style_object
+        : deterministic_style_object(target_node._style);
     const previous_value = style_object[style_property];
 
     if (eligibility._action === "set-style") {
       style_object[style_property] = style_value;
-      target_node._style = style_object;
+      if (!nested_style) target_node._style = style_object;
 
       return {
         _ok: true,
@@ -11447,6 +12242,7 @@ export function apply_deterministic_view_edit(input: {
           _target_id: eligibility._target_id,
           _resolved_by: deterministic_resolved_by_from_eligibility(eligibility),
           _style_property: style_property,
+          ...(style_object_path ? { _style_object_path: style_object_path } : {}),
           ...(previous_value !== undefined ? { _previous_value: previous_value } : {}),
           _next_value: style_value,
         },
@@ -11454,7 +12250,15 @@ export function apply_deterministic_view_edit(input: {
     }
 
     delete style_object[style_property];
-    if (deterministic_style_is_empty(style_object)) {
+    if (nested_style?._ok && deterministic_style_is_empty(style_object) && nested_style._parent && nested_style._leaf) {
+      deterministic_remove_nested_property_value({
+        _parent: nested_style._parent,
+        _leaf: nested_style._leaf,
+        _path: nested_style._path,
+      });
+    } else if (nested_style) {
+      // Nested style objects mutate in place.
+    } else if (deterministic_style_is_empty(style_object)) {
       delete target_node._style;
     } else {
       target_node._style = style_object;
@@ -11469,6 +12273,7 @@ export function apply_deterministic_view_edit(input: {
         _target_id: eligibility._target_id,
         _resolved_by: deterministic_resolved_by_from_eligibility(eligibility),
         _style_property: style_property,
+        ...(style_object_path ? { _style_object_path: style_object_path } : {}),
         ...(previous_value !== undefined ? { _previous_value: previous_value } : {}),
       },
     };
@@ -12056,6 +12861,9 @@ function build_view_edit_intent(input: {
     ...(input.resolved_task._edit_style_property
       ? { _style_property: input.resolved_task._edit_style_property }
       : {}),
+    ...(input.resolved_task._edit_style_object_path
+      ? { _style_object_path: input.resolved_task._edit_style_object_path }
+      : {}),
     ...(input.resolved_task._edit_style_value
       ? { _style_value: input.resolved_task._edit_style_value }
       : {}),
@@ -12064,6 +12872,9 @@ function build_view_edit_intent(input: {
       : {}),
     ...(input.resolved_task._edit_property_name
       ? { _property_name: input.resolved_task._edit_property_name }
+      : {}),
+    ...(input.resolved_task._edit_property_path
+      ? { _property_path: input.resolved_task._edit_property_path }
       : {}),
     ...(input.resolved_task._edit_property_value !== undefined
       ? { _property_value: input.resolved_task._edit_property_value }
@@ -12906,6 +13717,7 @@ type XVibeArtifactGenerationContext = {
   _plan: XVibeAppPlan;
   _intent_plan?: XVibeJsonObject;
   _semantic_generation_plan?: XVibeSemanticGenerationPlan;
+  _planner_v2_generation_handoff?: XVibePlannerV2GenerationHandoff;
   _resolved_task?: XVibeResolvedTask;
   _app_id: string;
   _env: string;
@@ -13029,6 +13841,34 @@ export class XVibeModule extends XModule {
       }
     },
 
+    "end-planning": {
+      _name: "end-planning",
+      _scope: "module",
+      _description:
+        "End initial planning without confirmation or generation, preserving the current planning draft for manual work.",
+      _params: {
+        _app_id: "Target app id.",
+        _env: "Optional environment. Default: default.",
+        _conversation_id: "Conversation id containing the current planning draft.",
+        _message_id: "Optional message id for caller correlation.",
+        _artifact: "Optional project-plan artifact fallback.",
+        _project_plan: "Optional project-plan payload fallback."
+      }
+    },
+
+    "resume-planning": {
+      _name: "resume-planning",
+      _scope: "module",
+      _description:
+        "Resume an intentionally ended initial-planning draft without building or confirming it.",
+      _params: {
+        _app_id: "Target app id.",
+        _env: "Optional environment. Default: default.",
+        _conversation_id: "Conversation id containing the current planning draft.",
+        _message_id: "Optional message id for caller correlation."
+      }
+    },
+
     "apply-view-edit": {
       _name: "apply-view-edit",
       _scope: "module",
@@ -13043,8 +13883,13 @@ export class XVibeModule extends XModule {
         _target_type: "Optional target XUI type.",
         _before_id: "Anchor XUI object id for move-object or duplicate-object before placement.",
         _after_id: "Anchor XUI object id for move-object or duplicate-object after placement.",
+        _position: "Optional move/add placement: append, prepend, before, or after.",
+        _destination_id: "Destination/container XUI object id for move-object.",
+        _destination_text: "Optional destination visible text for move-object.",
+        _destination_type: "Optional destination XUI type for move-object.",
         _child: "Child XUI object for add-child.",
         _property_name: "Property name for property edits.",
+        _property_path: "Nested property path for property edits.",
         _property_value: "Property value for set-property.",
         _interaction_scope: "Interaction scope for set-interaction: _on or _once. Default: _on.",
         _trigger: "Interaction trigger for set-interaction. V1 supports click.",
@@ -13052,13 +13897,42 @@ export class XVibeModule extends XModule {
         _flow: "Flow binding for bind-flow: string flow id or { _id, _payload } object.",
         _flow_event: "Flow event for bind-flow. Default: click.",
         _flow_auto: "Whether XUI auto-binds the flow. Default: true.",
+        _runtime_xui_types: "Optional registered runtime XUI types accepted for add-child and replace-object validation.",
         _style_property: "Style property for style edits.",
+        _style_object_path: "Nested style object path for set-style and remove-style.",
         _style_value: "Style value for set-style.",
         _styles: "Style object for set-styles.",
         _class_name: "Class name for add/remove/toggle class edits.",
         _old_class_name: "Old class name for replace-class.",
         _new_class_name: "New class name for replace-class.",
         _object_value: "Replacement object for replace-object."
+      }
+    },
+
+    "apply-runtime-repair": {
+      _name: "apply-runtime-repair",
+      _scope: "module",
+      _description:
+        "Apply an approval-gated deterministic runtime repair artifact by revalidating and routing through existing view/flow persistence boundaries.",
+      _params: {
+        _app_id: "Target app id.",
+        _env: "Target environment.",
+        _repair: "runtime-repair artifact returned by RuntimeDebugRepairProcessor."
+      }
+    },
+
+    "plan-semantic-view-edit": {
+      _name: "plan-semantic-view-edit",
+      _scope: "module",
+      _description:
+        "Plan deterministic semantic structured view edits from a structured target/change request. Produces the canonical mutation-plan format with xvibe.apply-view-edit primitives and does not use AI.",
+      _params: {
+        _app_id: "Target app id.",
+        _env: "Optional environment. Default: default.",
+        _view_id: "Persisted view id.",
+        _target: "Structured semantic target descriptor with _id or text/label/title/subtitle and optional _type/_semantic_child.",
+        _changes: "Array of semantic property/style changes.",
+        _apply: "Optional boolean. Default false. When true, execute the generated mutation-plan through apply-mutation-plan."
       }
     },
 
@@ -13168,6 +14042,21 @@ export class XVibeModule extends XModule {
         _env: "Target environment.",
         _prompt: "Natural-language Data Feature request.",
         _existing_draft: "Optional existing Data Feature draft context to preserve."
+      }
+    },
+
+    "data-feature": {
+      _name: "data-feature",
+      _scope: "module",
+      _description:
+        "Plan or apply a deterministic full CRUD Data Feature through the execution graph executor without AI routing.",
+      _params: {
+        _app_id: "Target app id.",
+        _env: "Optional environment. Default: default.",
+        _feature_name: "Human-readable feature name.",
+        _entity_id: "Canonical runtime entity id.",
+        _fields: "Array of field descriptors. V1 supports String, Number, Boolean, and Date.",
+        _apply: "Optional boolean. Default false. When true, execute the canonical CRUD graph after conflict preflight."
       }
     },
 
@@ -13380,6 +14269,17 @@ export class XVibeModule extends XModule {
         _mode: "Runtime mode: system, build, or runtime.",
         _skills: "Runtime skills snapshot from _x.getSkills()."
       }
+    },
+    "get-runtime-skills": {
+      _name: "get-runtime-skills",
+      _scope: "module",
+      _description:
+        "Read the exact scoped runtime/client skill registry snapshot for an app/env without falling back to another scope.",
+      _params: {
+        _app_id: "Target app id.",
+        _env: "Runtime environment. Defaults to default.",
+        _mode: "Runtime mode. Defaults to runtime."
+      }
     }
   };
   private readonly selector: VibeKnowledgeSelector;
@@ -13392,7 +14292,9 @@ export class XVibeModule extends XModule {
   private readonly intent_engine: XVibeIntentEngine;
   private readonly generation_manager: GenerationManager;
   private readonly artifact_executor: ArtifactExecutor;
+  private readonly planner_v2_generation_adapter: PlannerV2GenerationAdapter;
   private readonly execution_graph_executor: ExecutionGraphExecutor;
+  private readonly data_feature_operation: DataFeatureOperation;
   private readonly guide_recommendation_engine: GuideRecommendationEngine;
   private readonly guide_recommendation_cache =
     new Map<string, GuideRecommendationCacheEntry>();
@@ -13440,9 +14342,13 @@ export class XVibeModule extends XModule {
         this.generate_planned_artifacts.bind(this),
     });
     this.artifact_executor = new ArtifactExecutor();
+    this.planner_v2_generation_adapter = new PlannerV2GenerationAdapter();
     this.execution_graph_executor = new ExecutionGraphExecutor(
       undefined,
       this.artifact_executor,
+    );
+    this.data_feature_operation = new DataFeatureOperation(
+      this.execution_graph_executor,
     );
     this.guide_recommendation_engine = new GuideRecommendationEngine();
   }
@@ -17033,6 +17939,7 @@ export class XVibeModule extends XModule {
     app_id: string;
     env: string;
     semantic_generation_plan?: XVibeSemanticGenerationPlan;
+    planner_v2_generation_handoff?: XVibePlannerV2GenerationHandoff;
   }): Promise<VibeIntentPlan> {
     const runtime_mode =
       params.app_id === "vibe-system"
@@ -17046,8 +17953,17 @@ export class XVibeModule extends XModule {
         _app_id: params.app_id,
         _env: params.env,
       });
+    const memory_planner_v2_generation =
+      read_xvibe_planner_v2_generation_handoff_from_project_memory(project_memory);
+    const planner_v2_generation_handoff =
+      params.planner_v2_generation_handoff ??
+      (memory_planner_v2_generation?._ok
+        ? memory_planner_v2_generation._handoff
+        : undefined);
     const memory_semantic_generation =
-      normalize_xvibe_project_memory_semantic_generation_plan(project_memory);
+      planner_v2_generation_handoff
+        ? undefined
+        : normalize_xvibe_project_memory_semantic_generation_plan(project_memory);
     const semantic_generation_plan =
       params.semantic_generation_plan ??
       (memory_semantic_generation?._ok ? memory_semantic_generation._plan : undefined);
@@ -17061,7 +17977,20 @@ export class XVibeModule extends XModule {
       ...(semantic_generation_plan
         ? { _semantic_generation_plan: true }
         : {}),
+      ...(planner_v2_generation_handoff
+        ? { _planner_v2_generation_handoff: true }
+        : {}),
     });
+
+    if (planner_v2_generation_handoff) {
+      const handoff_intent =
+        merge_xvibe_planner_v2_generation_handoff_into_intent_plan(
+          inferred_intent,
+          planner_v2_generation_handoff,
+        );
+      this.log_intent_plan("app", handoff_intent);
+      return handoff_intent;
+    }
 
     if (inferred_intent._intent_type === "module") {
       const module_intent =
@@ -17122,6 +18051,15 @@ export class XVibeModule extends XModule {
           ? [
             "Confirmed Semantic Generation Plan:",
             ...semantic_generation_plan_prompt_lines(semantic_generation_plan),
+            "",
+          ]
+          : []
+      ),
+      ...(
+        planner_v2_generation_handoff
+          ? [
+            "Confirmed Planner V2 Generation Handoff:",
+            ...planner_v2_generation_handoff_prompt_lines(planner_v2_generation_handoff),
             "",
           ]
           : []
@@ -18492,6 +19430,7 @@ export class XVibeModule extends XModule {
     _plan: XVibeAppPlan;
     _intent_plan?: XVibeJsonObject;
     _semantic_generation_plan?: XVibeSemanticGenerationPlan;
+    _planner_v2_generation_handoff?: XVibePlannerV2GenerationHandoff;
     _resolved_task?: XVibeResolvedTask;
     _app_id: string;
     _env: string;
@@ -18502,6 +19441,9 @@ export class XVibeModule extends XModule {
       ...(input._intent_plan ? { _intent_plan: input._intent_plan } : {}),
       ...(input._semantic_generation_plan
         ? { _semantic_generation_plan: input._semantic_generation_plan }
+        : {}),
+      ...(input._planner_v2_generation_handoff
+        ? { _planner_v2_generation_handoff: input._planner_v2_generation_handoff }
         : {}),
       ...(input._resolved_task ? { _resolved_task: input._resolved_task } : {}),
       _app_id: input._app_id,
@@ -18589,6 +19531,26 @@ export class XVibeModule extends XModule {
       _app_id: input._context._app_id,
     });
 
+    if (input._context._planner_v2_generation_handoff) {
+      const summary =
+        await this.planner_v2_generation_adapter.materialize_artifact({
+          _handoff: input._context._planner_v2_generation_handoff,
+          _item: input._item,
+          _app_id: input._context._app_id,
+          _env: input._context._env,
+          ...(input._context._generation_id
+            ? { _generation_id: input._context._generation_id }
+            : {}),
+        });
+
+      _xlog.log("[xvibe] planner v2 artifact generation completed", {
+        _artifact_type: summary._artifact_type,
+        _artifact_id: summary._artifact_id,
+        _app_id: input._context._app_id,
+      });
+
+      return summary;
+    }
 
     if (artifact_type === "module-spec") {
       const module_spec = await this._generate_module_spec(new XCommand({
@@ -21818,6 +22780,235 @@ export class XVibeModule extends XModule {
     });
   }
 
+  async _apply_runtime_repair(xcmd: XCommand) {
+    try {
+      const params =
+        _xu.is_plain_object(xcmd?._params) ? xcmd._params : {};
+      const app_id =
+        read_required_string(params._app_id, "_app_id");
+      const env =
+        read_required_string(params._env ?? DEFAULT_ENV, "_env");
+      const repair =
+        _xu.is_plain_object(params._repair)
+          ? params._repair as XVibeRuntimeRepairArtifact
+          : undefined;
+      if (!repair || repair._type !== "runtime-repair") {
+        return explicit_error(
+          "E_XVIBE_RUNTIME_REPAIR_INVALID",
+          "Invalid '_repair': expected a runtime-repair artifact.",
+        );
+      }
+      if (repair._status !== "proposed" || repair._requires_approval !== true) {
+        return explicit_error(
+          "E_XVIBE_RUNTIME_REPAIR_NOT_PROPOSED",
+          "Runtime repair artifact is not an approval-gated proposed repair.",
+        );
+      }
+      if (!Array.isArray(repair._changes) || repair._changes.length === 0) {
+        return {
+          _ok: true,
+          _status: "completed",
+          _changed: false,
+          _already_completed: true,
+          _repair: repair,
+        };
+      }
+
+      const results: any[] = [];
+      for (const change of repair._changes) {
+        if (!_xu.is_plain_object(change)) {
+          return explicit_error(
+            "E_XVIBE_RUNTIME_REPAIR_CHANGE_INVALID",
+            "Runtime repair change must be an object.",
+          );
+        }
+
+        if (change._change_type === "view-set-property") {
+          const operation =
+            _xu.is_plain_object(change._operation)
+              ? change._operation as Record<string, any>
+              : undefined;
+          const operation_params =
+            _xu.is_plain_object(operation?._params)
+              ? operation?._params as Record<string, any>
+              : undefined;
+          if (
+            operation?._module !== "xvibe" ||
+            operation?._op !== "apply-view-edit" ||
+            !operation_params
+          ) {
+            return explicit_error(
+              "E_XVIBE_RUNTIME_REPAIR_VIEW_OPERATION_INVALID",
+              "Runtime repair view changes must route through xvibe.apply-view-edit.",
+            );
+          }
+          if (
+            read_optional_string(operation_params._app_id, "_app_id") !== app_id ||
+            read_optional_string(operation_params._env, "_env") !== env
+          ) {
+            return explicit_error(
+              "E_XVIBE_RUNTIME_REPAIR_SCOPE_MISMATCH",
+              "Runtime repair view operation scope does not match the apply request.",
+            );
+          }
+
+          const result = await this._apply_view_edit({
+            _params: operation_params,
+          } as XCommand);
+          if (!result?._ok) return result;
+          results.push({
+            _change_id: change._id,
+            _change_type: change._change_type,
+            _result: result,
+          });
+          continue;
+        }
+
+        if (change._change_type === "flow-add-refresh-step") {
+          const flow_id =
+            read_required_string(change._flow_id, "_flow_id");
+          const entity =
+            read_required_string(change._entity, "_entity");
+          const data_source =
+            read_required_string(change._data_source, "_data_source");
+          const result =
+            await apply_runtime_flow_refresh_repair({
+              _app_id: app_id,
+              _env: env,
+              _flow_id: flow_id,
+              _entity: entity,
+              _data_source: data_source,
+            });
+          if (!result?._ok) return result;
+          if (result._changed) {
+            _xem.fire("vibe:flow-updated", {
+              _app_id: app_id,
+              _env: env,
+              _flow_id: flow_id,
+            });
+          }
+          results.push({
+            _change_id: change._id,
+            _change_type: change._change_type,
+            _result: result,
+          });
+          continue;
+        }
+
+        return explicit_error(
+          "E_XVIBE_RUNTIME_REPAIR_CHANGE_UNSUPPORTED",
+          `Unsupported runtime repair change type: ${String((change as any)._change_type ?? "")}`,
+        );
+      }
+
+      return {
+        _ok: true,
+        _status: "completed",
+        _changed: results.some((result) => result?._result?._changed !== false),
+        _changes_applied: results.length,
+        _results: results,
+      };
+    } catch (error) {
+      const structured = structured_error_payload(error);
+      if (structured) return structured;
+
+      return explicit_error(
+        "E_XVIBE_RUNTIME_REPAIR_APPLY_FAILED",
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
+
+  async _plan_semantic_view_edit(xcmd: XCommand) {
+    try {
+      const params =
+        _xu.is_plain_object(xcmd?._params) ? xcmd._params : {};
+      const app_id =
+        read_required_string(params._app_id, "_app_id");
+      const env =
+        read_required_string(params._env ?? DEFAULT_ENV, "_env");
+      const view_id =
+        read_required_string(params._view_id, "_view_id");
+      const target =
+        _xu.is_plain_object(params._target)
+          ? params._target as XVibeJsonObject
+          : undefined;
+      const changes =
+        Array.isArray(params._changes) ? params._changes : undefined;
+      if (!target) {
+        return explicit_error(
+          "E_XVIBE_SEMANTIC_VIEW_EDIT_TARGET_NOT_FOUND",
+          "Semantic target is required.",
+        );
+      }
+      if (!changes) {
+        return explicit_error(
+          "E_XVIBE_SEMANTIC_VIEW_EDIT_SEMANTIC_PROPERTY_UNSUPPORTED",
+          "Semantic changes must be an array.",
+        );
+      }
+
+      const view =
+        await this.load_current_view_for_refine({
+          _app_id: app_id,
+          _env: env,
+          _view_id: view_id,
+        });
+      const planned =
+        planSemanticViewEdit({
+          _app_id: app_id,
+          _env: env,
+          _view_id: view_id,
+          _view: view,
+          _target: target,
+          _changes: changes,
+          _runtime_skills: this.get_runtime_skills(app_id, env),
+        });
+      if (!planned._ok) {
+        return {
+          _ok: false,
+          _reason: planned._reason,
+          _error: planned._error,
+          ...(planned._details ? { _details: planned._details } : {}),
+        };
+      }
+
+      const result: XVibeJsonObject = {
+        _ok: true,
+        _artifact_type: "mutation-plan",
+        _plan: planned._plan,
+        _resolved_target: planned._resolved_target,
+        ...(planned._semantic_child ? { _semantic_child: planned._semantic_child } : {}),
+        _applied: false,
+      };
+      if (params._apply !== true) {
+        return result;
+      }
+
+      const apply_result =
+        await this._apply_mutation_plan({
+          ...xcmd,
+          _params: {
+            _app_id: app_id,
+            _env: env,
+            _plan: planned._plan,
+            _suppress_conversation_artifact_persistence: true,
+          },
+        } as unknown as XCommand);
+
+      return {
+        ...result,
+        _applied: true,
+        _apply_result: apply_result,
+      };
+    } catch (error) {
+      return explicit_error(
+        "E_XVIBE_SEMANTIC_VIEW_EDIT_FAILED",
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
+
   async _apply_generated_operation(xcmd: XCommand) {
     try {
       const params =
@@ -24390,6 +25581,10 @@ export class XVibeModule extends XModule {
     return result;
   }
 
+  async _data_feature(xcmd: XCommand) {
+    return this.data_feature_operation.apply(xcmd);
+  }
+
   async _materialize_confirmed_plan(xcmd: XCommand) {
     const params =
       _xu.is_plain_object(xcmd?._params) ? xcmd._params as XVibeJsonObject : {};
@@ -24496,6 +25691,30 @@ export class XVibeModule extends XModule {
       }
     };
 
+    const persist_completed_lifecycle = async () => {
+      if (dry_run) return;
+      const patch_response =
+        await _x.execute({
+          _module: "server-xvm",
+          _op: "patch-project-memory",
+          _params: {
+            _app_id: app_id,
+            _env: env,
+            _patch: {
+              ...(planner_v2_generation_handoff ? { _stage: "completed" } : {}),
+              _materialized_confirmed_plan: clone_json(ledger),
+            },
+          },
+        } as any);
+      if (_xu.is_plain_object(patch_response) && patch_response._ok === false) {
+        throw_explicit_error(
+          "E_XVIBE_MATERIALIZE_LIFECYCLE_PERSIST_FAILED",
+          "Materialization completion lifecycle could not be persisted.",
+          { _error: patch_response._error },
+        );
+      }
+    };
+
     const begin_stage = async (stage_id: XVibeMaterializeConfirmedPlanStageId) => {
       materialize_stage_begin(ledger, stage_id);
       _xlog.log("[xvibe] materialize-confirmed-plan stage start", {
@@ -24567,8 +25786,205 @@ export class XVibeModule extends XModule {
     };
 
     let semantic_plan: XVibeSemanticGenerationPlan | undefined;
+    let planner_v2_generation_handoff: XVibePlannerV2GenerationHandoff | undefined;
+    let planner_v2_execution_plan: XVibeArtifactExecutionItem[] = [];
+    const planner_v2_flow_ids_materialized = new Set<string>();
+    let planner_v2_materialized_primary_view_id: string | undefined;
+    let planner_v2_materialized_refresh: XVibeJsonObject | undefined;
     let canonical_entities: XVibeMaterializeCanonicalEntity[] = [];
     const forced_stages = new Set<XVibeMaterializeConfirmedPlanStageId>();
+
+    const planner_v2_primary_view_id = () =>
+      planner_v2_generation_handoff?._views.find((view) => view._view_kind === "tracker_main")?._id ??
+      planner_v2_generation_handoff?._views[0]?._id;
+
+    const truth_default_view_id = (truth: {
+      _runtime_assets?: Partial<XVibeRuntimeAssets>;
+    }) => {
+      const app =
+        _xu.is_plain_object((truth._runtime_assets as XVibeJsonObject | undefined)?._app)
+          ? (truth._runtime_assets as XVibeJsonObject)._app as XVibeJsonObject
+          : undefined;
+      const meta =
+        _xu.is_plain_object(app?._meta)
+          ? app._meta as XVibeJsonObject
+          : undefined;
+      const config =
+        _xu.is_plain_object(app?._config)
+          ? app._config as XVibeJsonObject
+          : undefined;
+      const start =
+        _xu.is_plain_object(config?._start)
+          ? config._start as XVibeJsonObject
+          : undefined;
+      return {
+        _entry_view_id: read_optional_string(meta?._entry_view_id, "_meta._entry_view_id"),
+        _start_view_id: read_optional_string(start?._view_id, "_config._start._view_id"),
+      };
+    };
+
+    const planner_v2_default_view_matches = (
+      truth: { _runtime_assets?: Partial<XVibeRuntimeAssets> },
+      view_id: string,
+    ) => {
+      const defaults = truth_default_view_id(truth);
+      return defaults._entry_view_id === view_id && defaults._start_view_id === view_id;
+    };
+
+    const force_planner_v2_view_validation_stages = () => {
+      for (const stage_id of [
+        "ensure-views",
+        "validate-bindings",
+        "operational-smoke",
+        "record-completion",
+      ] as const) {
+        const stage = materialize_stage(ledger, stage_id);
+        stage._status = "pending";
+        delete stage._error;
+        forced_stages.add(stage_id);
+      }
+    };
+
+    const final_materialization_payload = async () => {
+      const final_truth = await load_truth();
+      const primary_view_id =
+        planner_v2_materialized_primary_view_id ??
+        planner_v2_primary_view_id();
+      const defaults = truth_default_view_id(final_truth);
+      const default_view_id =
+        defaults._entry_view_id ??
+        defaults._start_view_id ??
+        primary_view_id;
+      const refresh =
+        planner_v2_materialized_refresh ??
+        ({
+          _app: (final_truth._runtime_assets as XVibeJsonObject | undefined)?._app,
+          _default_view_id: default_view_id,
+          ...(primary_view_id ? { _primary_view_id: primary_view_id } : {}),
+        } as XVibeJsonObject);
+      const payload = {
+        ...clone_json(ledger),
+        ...(primary_view_id
+          ? {
+            _primary_view_id: primary_view_id,
+            _default_view_id: default_view_id ?? primary_view_id,
+            _refresh: refresh,
+          }
+          : {}),
+      };
+      return {
+        _ok: ledger._status === "completed",
+        _result: clone_json(payload),
+        ...clone_json(payload),
+      };
+    };
+
+    const materialize_planner_v2_artifacts = async (
+      artifact_type: "entity" | "flow" | "view",
+      items: XVibeArtifactExecutionItem[],
+    ): Promise<{ _changed: boolean; _skipped?: boolean }> => {
+      if (!planner_v2_generation_handoff) {
+        throw_explicit_error(
+          "E_XVIBE_MATERIALIZE_V2_HANDOFF_MISSING",
+          "Planner V2 materialization requires a confirmed generation handoff.",
+        );
+      }
+      if (items.length === 0) {
+        return { _changed: false, _skipped: true };
+      }
+
+      let changed = false;
+      for (const item of items) {
+        if (dry_run) {
+          const artifact_id = read_optional_string(item._artifact_id, "_artifact_id");
+          if (artifact_type === "entity") materialize_unique_push(ledger._existing._entities, artifact_id);
+          if (artifact_type === "flow") materialize_unique_push(ledger._existing._flows, artifact_id);
+          if (artifact_type === "view") materialize_unique_push(ledger._existing._views, artifact_id);
+          continue;
+        }
+
+        const summary =
+          await this.planner_v2_generation_adapter.materialize_artifact({
+            _handoff: planner_v2_generation_handoff,
+            _item: item,
+            _app_id: app_id,
+            _env: env,
+          });
+        if (summary._artifact_type === "entity") {
+          materialize_unique_push(ledger._created._entities, summary._artifact_id);
+        } else if (summary._artifact_type === "flow") {
+          materialize_unique_push(ledger._created._flows, summary._artifact_id);
+          planner_v2_flow_ids_materialized.add(summary._artifact_id);
+        } else if (summary._artifact_type === "view") {
+          materialize_unique_push(ledger._created._views, summary._artifact_id);
+          if (summary._primary_view_id) {
+            planner_v2_materialized_primary_view_id = summary._primary_view_id;
+          }
+          if (_xu.is_plain_object(summary._refresh)) {
+            planner_v2_materialized_refresh = clone_json(summary._refresh as XVibeJsonObject);
+          }
+        }
+        changed = true;
+      }
+
+      return { _changed: changed };
+    };
+
+    const verify_planner_v2_materialized_artifacts = async () => {
+      if (!planner_v2_generation_handoff) return;
+      if (dry_run) {
+        ledger._verified._bindings = true;
+        ledger._verified._operational = true;
+        return;
+      }
+      const truth = await load_truth();
+      record_runtime_existing(truth._runtime_assets);
+      const entity_ids = new Set(materialize_runtime_ids(truth._runtime_assets, "_entities"));
+      const view_ids = new Set(materialize_runtime_ids(truth._runtime_assets, "_views"));
+      const flow_ids = new Set(materialize_runtime_ids(truth._runtime_assets, "_flows"));
+      const missing_entities =
+        planner_v2_generation_handoff._entities
+          .map((entity) => entity._id)
+          .filter((id) => !entity_ids.has(id));
+      const missing_views =
+        planner_v2_generation_handoff._views
+          .map((view) => view._id)
+          .filter((id) => !view_ids.has(id));
+      const missing_flows =
+        planner_v2_generation_handoff._flows
+          .map((flow) => flow._id)
+          .filter((id) => !flow_ids.has(id));
+      const primary_view_id = planner_v2_primary_view_id();
+      const default_view_mismatch =
+        primary_view_id
+          ? !planner_v2_default_view_matches(truth, primary_view_id)
+          : false;
+
+      if (
+        missing_entities.length > 0 ||
+        missing_views.length > 0 ||
+        missing_flows.length > 0 ||
+        default_view_mismatch
+      ) {
+        throw_explicit_error(
+          "E_XVIBE_MATERIALIZE_V2_ARTIFACTS_MISSING",
+          "Planner V2 materialization did not persist all confirmed artifacts.",
+          {
+            _missing_entities: missing_entities,
+            _missing_views: missing_views,
+            _missing_flows: missing_flows,
+            ...(default_view_mismatch
+              ? {
+                _default_view_mismatch: {
+                  _expected_view_id: primary_view_id,
+                  ...truth_default_view_id(truth),
+                },
+              }
+              : {}),
+          },
+        );
+      }
+    };
 
     const run_stage = async (
       stage_id: XVibeMaterializeConfirmedPlanStageId,
@@ -24641,6 +26057,48 @@ export class XVibeModule extends XModule {
 
     if (!await stop_if_failed("normalize-plan", async () => {
       const truth = await load_truth();
+      const confirmed_planner_version =
+        read_optional_string(
+          (truth._project_memory as XVibeJsonObject | undefined)?._confirmed_planner_version,
+          "_confirmed_planner_version",
+        );
+      if (confirmed_planner_version === "v2") {
+        const planner_v2_generation =
+          read_xvibe_planner_v2_generation_handoff_from_project_memory(
+            truth._project_memory,
+          );
+        if (!planner_v2_generation || !planner_v2_generation._ok) {
+          throw_explicit_error(
+            "E_XVIBE_MATERIALIZE_CONFIRMED_PLAN_MISSING",
+            "Materialization requires a confirmed Planner V2 application plan in Project Memory.",
+            {
+              _errors:
+                planner_v2_generation && !planner_v2_generation._ok
+                  ? planner_v2_generation._errors
+                  : ["planner_v2_generation_handoff_missing"],
+            },
+          );
+        }
+        planner_v2_generation_handoff = planner_v2_generation._handoff;
+        planner_v2_execution_plan =
+          this.planner.build_execution_plan(
+            this.planner_v2_generation_adapter.create_app_plan(
+              planner_v2_generation_handoff,
+            ),
+          );
+        const primary_view_id = planner_v2_primary_view_id();
+        if (primary_view_id && !planner_v2_default_view_matches(truth, primary_view_id)) {
+          force_planner_v2_view_validation_stages();
+        }
+        _xlog.log("[xvibe] materialize-confirmed-plan Planner V2 handoff selected", {
+          _app_id: app_id,
+          _env: env,
+          _entities: planner_v2_generation_handoff._entities.map((entity) => entity._id),
+          _views: planner_v2_generation_handoff._views.map((view) => view._id),
+          _flows: planner_v2_generation_handoff._flows.map((flow) => flow._id),
+        });
+        return { _changed: false };
+      }
       const normalized =
         normalize_xvibe_project_memory_semantic_generation_plan(truth._project_memory);
       if (!normalized || !normalized._ok) {
@@ -24691,13 +26149,37 @@ export class XVibeModule extends XModule {
       return { _ok: false, _result: clone_json(ledger), ...clone_json(ledger) };
     }
 
-    if (!semantic_plan) {
+    if (!semantic_plan && !planner_v2_generation_handoff) {
       const truth = await load_truth();
-      const normalized =
-        normalize_xvibe_project_memory_semantic_generation_plan(truth._project_memory);
-      if (normalized && normalized._ok) {
+      const confirmed_planner_version =
+        read_optional_string(
+          (truth._project_memory as XVibeJsonObject | undefined)?._confirmed_planner_version,
+          "_confirmed_planner_version",
+        );
+      if (confirmed_planner_version === "v2") {
+        const planner_v2_generation =
+          read_xvibe_planner_v2_generation_handoff_from_project_memory(
+            truth._project_memory,
+          );
+        if (planner_v2_generation?._ok) {
+          planner_v2_generation_handoff = planner_v2_generation._handoff;
+          planner_v2_execution_plan =
+            this.planner.build_execution_plan(
+              this.planner_v2_generation_adapter.create_app_plan(
+                planner_v2_generation_handoff,
+              ),
+            );
+        }
+      }
+      const normalized = planner_v2_generation_handoff
+        ? undefined
+        : normalize_xvibe_project_memory_semantic_generation_plan(truth._project_memory);
+      if (!planner_v2_generation_handoff && normalized && normalized._ok) {
         semantic_plan = normalized._plan;
-      } else if (_xu.is_plain_object((truth._project_memory as XVibeJsonObject | undefined)?._semantic_generation_plan)) {
+      } else if (
+        !planner_v2_generation_handoff &&
+        _xu.is_plain_object((truth._project_memory as XVibeJsonObject | undefined)?._semantic_generation_plan)
+      ) {
         semantic_plan =
           (truth._project_memory as XVibeJsonObject)._semantic_generation_plan as XVibeSemanticGenerationPlan;
       }
@@ -24732,7 +26214,7 @@ export class XVibeModule extends XModule {
           stage._id === "ensure-lifecycle-flows"
         )
         .some((stage) => stage._status !== "completed" && stage._status !== "skipped");
-    if (!semantic_plan && plan_required_for_remaining_stages) {
+    if (!semantic_plan && !planner_v2_generation_handoff && plan_required_for_remaining_stages) {
       await fail_stage(
         "normalize-plan",
         materialize_stage_error(
@@ -24866,6 +26348,12 @@ export class XVibeModule extends XModule {
     }
 
     if (!await stop_if_failed("ensure-entities", async () => {
+      if (planner_v2_generation_handoff) {
+        return materialize_planner_v2_artifacts(
+          "entity",
+          planner_v2_execution_plan.filter((item) => item._artifact_type === "entity"),
+        );
+      }
       const truth = await load_truth();
       record_runtime_existing(truth._runtime_assets);
       let changed = false;
@@ -24916,6 +26404,20 @@ export class XVibeModule extends XModule {
     }
 
     if (!await stop_if_failed("ensure-crud", async () => {
+      if (planner_v2_generation_handoff) {
+        const crud_flow_items =
+          planner_v2_execution_plan.filter((item) => {
+            if (item._artifact_type !== "flow") return false;
+            const flow =
+              planner_v2_generation_handoff?._flows.find((candidate) =>
+                candidate._id === item._artifact_id
+              );
+            return flow?._flow_kind === "create_record" ||
+              flow?._flow_kind === "update_record" ||
+              flow?._flow_kind === "delete_record";
+          });
+        return materialize_planner_v2_artifacts("flow", crud_flow_items);
+      }
       let changed = false;
       for (const entity of canonical_entities) {
         const entity_id = entity._entity_name;
@@ -24970,6 +26472,15 @@ export class XVibeModule extends XModule {
     }
 
     if (!await stop_if_failed("ensure-lifecycle-flows", async () => {
+      if (planner_v2_generation_handoff) {
+        const lifecycle_flow_items =
+          planner_v2_execution_plan.filter((item) =>
+            item._artifact_type === "flow" &&
+            typeof item._artifact_id === "string" &&
+            !planner_v2_flow_ids_materialized.has(item._artifact_id)
+          );
+        return materialize_planner_v2_artifacts("flow", lifecycle_flow_items);
+      }
       let changed = false;
       const primary = primary_entity();
       const fallback_entity =
@@ -25035,6 +26546,12 @@ export class XVibeModule extends XModule {
     }
 
     if (!await stop_if_failed("ensure-views", async () => {
+      if (planner_v2_generation_handoff) {
+        return materialize_planner_v2_artifacts(
+          "view",
+          planner_v2_execution_plan.filter((item) => item._artifact_type === "view"),
+        );
+      }
       const truth = await load_truth();
       record_runtime_existing(truth._runtime_assets);
       return { _changed: false, _skipped: true };
@@ -25044,6 +26561,9 @@ export class XVibeModule extends XModule {
     }
 
     if (!await stop_if_failed("compose-primary-experience", async () => {
+      if (planner_v2_generation_handoff) {
+        return { _changed: false, _skipped: true };
+      }
       const truth = await load_truth();
       const starter = truth._starter;
       if (!starter) {
@@ -25092,6 +26612,11 @@ export class XVibeModule extends XModule {
     }
 
     if (!await stop_if_failed("validate-bindings", async () => {
+      if (planner_v2_generation_handoff) {
+        await verify_planner_v2_materialized_artifacts();
+        ledger._verified._bindings = true;
+        return { _changed: false };
+      }
       const truth = await load_truth();
       const completion =
         await this.guide_primary_experience_completion({
@@ -25115,6 +26640,12 @@ export class XVibeModule extends XModule {
     }
 
     if (!await stop_if_failed("operational-smoke", async () => {
+      if (planner_v2_generation_handoff) {
+        await verify_planner_v2_materialized_artifacts();
+        ledger._verified._bindings = true;
+        ledger._verified._operational = true;
+        return { _changed: false };
+      }
       const truth = await load_truth();
       const completion =
         await this.guide_primary_experience_completion({
@@ -25151,12 +26682,8 @@ export class XVibeModule extends XModule {
     }
 
     materialize_final_status(ledger);
-    await persist_ledger();
-    return {
-      _ok: ledger._status === "completed",
-      _result: clone_json(ledger),
-      ...clone_json(ledger),
-    };
+    await persist_completed_lifecycle();
+    return final_materialization_payload();
   }
 
   async _generate(xcmd: XCommand) {
@@ -25613,6 +27140,209 @@ export class XVibeModule extends XModule {
     });
   }
 
+  async _end_planning(xcmd: XCommand) {
+    try {
+      const params = _xu.is_plain_object(xcmd?._params) ? xcmd._params : {};
+      const app_id = normalize_safe_app_id(params._app_id);
+      const env = read_safe_path_segment(params._env ?? DEFAULT_ENV, "_env", XVIBE_INVALID_ENV);
+      const conversation_id =
+        read_safe_path_segment(
+          params._conversation_id,
+          "_conversation_id",
+          XVIBE_INVALID_CONVERSATION_ID,
+        );
+      const message_id = read_optional_string(params._message_id, "_message_id");
+      _xlog.log("[xvibe] end planning requested", {
+        _app_id: app_id,
+        _env: env,
+        _conversation_id: conversation_id,
+        ...(message_id ? { _message_id: message_id } : {}),
+      });
+
+      const stored_draft = ConversationManager.readPlanningDraft({
+        _app_id: app_id,
+        _env: env,
+        _conversation_id: conversation_id,
+      });
+      const fallback_draft = read_confirm_project_plan_fallback(params);
+      const draft = stored_draft ?? fallback_draft;
+      if (!draft) {
+        return explicit_error(
+          PLANNING_DRAFT_NOT_FOUND,
+          "Current conversation planning draft was not found.",
+          {
+            _app_id: app_id,
+            _env: env,
+            _conversation_id: conversation_id,
+            _fallback_provided: fallback_draft !== undefined,
+          },
+        );
+      }
+
+      const lifecycle = project_plan_manual_lifecycle(draft);
+      const planning = project_plan_with_lifecycle({
+        _draft: draft,
+        _lifecycle: lifecycle,
+        _manual: true,
+      });
+      const patch = project_plan_reference_memory_patch({
+        _draft: planning,
+        _lifecycle: lifecycle,
+      });
+      const patch_result = await _x.execute({
+        _module: "server-xvm",
+        _op: "patch-project-memory",
+        _params: {
+          _app_id: app_id,
+          _env: env,
+          _patch: patch,
+        },
+      });
+      if (!_xu.is_plain_object(patch_result) || patch_result._ok !== true) {
+        return explicit_error(
+          PROJECT_MEMORY_PATCH_FAILED,
+          "Project Memory patch failed.",
+          {
+            _result: patch_result,
+          },
+        );
+      }
+
+      ConversationManager.writePlanningDraft({
+        _app_id: app_id,
+        _env: env,
+        _conversation_id: conversation_id,
+        _draft: planning,
+      });
+
+      const memory = extract_project_memory(patch_result) ?? patch;
+      return {
+        _ok: true,
+        _result: {
+          _operation: "end-planning",
+          _ended: true,
+          _confirmed: false,
+          _app_id: app_id,
+          _env: env,
+          _conversation_id: conversation_id,
+          ...(message_id ? { _message_id: message_id } : {}),
+          _planning: clone_json(planning),
+          _runtime_lifecycle: clone_json(lifecycle),
+          _memory: clone_json(memory),
+        },
+      };
+    } catch (err) {
+      return explicit_error(
+        "E_XVIBE_END_PLANNING_FAILED",
+        "End planning failed.",
+        { _error: err instanceof Error ? err.message : String(err) },
+      );
+    }
+  }
+
+  async _resume_planning(xcmd: XCommand) {
+    try {
+      const params = _xu.is_plain_object(xcmd?._params) ? xcmd._params : {};
+      const app_id = normalize_safe_app_id(params._app_id);
+      const env = read_safe_path_segment(params._env ?? DEFAULT_ENV, "_env", XVIBE_INVALID_ENV);
+      const conversation_id =
+        read_safe_path_segment(
+          params._conversation_id,
+          "_conversation_id",
+          XVIBE_INVALID_CONVERSATION_ID,
+        );
+      const message_id = read_optional_string(params._message_id, "_message_id");
+      _xlog.log("[xvibe] resume planning requested", {
+        _app_id: app_id,
+        _env: env,
+        _conversation_id: conversation_id,
+        ...(message_id ? { _message_id: message_id } : {}),
+      });
+
+      const stored_draft = ConversationManager.readPlanningDraft({
+        _app_id: app_id,
+        _env: env,
+        _conversation_id: conversation_id,
+      });
+      const fallback_draft = read_confirm_project_plan_fallback(params);
+      const draft = stored_draft ?? fallback_draft;
+      if (!draft) {
+        return explicit_error(
+          PLANNING_DRAFT_NOT_FOUND,
+          "Current conversation planning draft was not found.",
+          {
+            _app_id: app_id,
+            _env: env,
+            _conversation_id: conversation_id,
+            _fallback_provided: fallback_draft !== undefined,
+          },
+        );
+      }
+
+      const lifecycle = project_plan_active_lifecycle(draft);
+      const planning = project_plan_with_lifecycle({
+        _draft: draft,
+        _lifecycle: lifecycle,
+        _manual: false,
+      });
+      const patch = {
+        ...project_plan_reference_memory_patch({
+          _draft: planning,
+          _lifecycle: lifecycle,
+        }),
+        _stage: "planning",
+      };
+      const patch_result = await _x.execute({
+        _module: "server-xvm",
+        _op: "patch-project-memory",
+        _params: {
+          _app_id: app_id,
+          _env: env,
+          _patch: patch,
+        },
+      });
+      if (!_xu.is_plain_object(patch_result) || patch_result._ok !== true) {
+        return explicit_error(
+          PROJECT_MEMORY_PATCH_FAILED,
+          "Project Memory patch failed.",
+          {
+            _result: patch_result,
+          },
+        );
+      }
+
+      ConversationManager.writePlanningDraft({
+        _app_id: app_id,
+        _env: env,
+        _conversation_id: conversation_id,
+        _draft: planning,
+      });
+
+      const memory = extract_project_memory(patch_result) ?? patch;
+      return {
+        _ok: true,
+        _result: {
+          _operation: "resume-planning",
+          _resumed: true,
+          _confirmed: false,
+          _app_id: app_id,
+          _env: env,
+          _conversation_id: conversation_id,
+          ...(message_id ? { _message_id: message_id } : {}),
+          _planning: clone_json(planning),
+          _runtime_lifecycle: clone_json(lifecycle),
+          _memory: clone_json(memory),
+        },
+      };
+    } catch (err) {
+      return explicit_error(
+        "E_XVIBE_RESUME_PLANNING_FAILED",
+        "Resume planning failed.",
+        { _error: err instanceof Error ? err.message : String(err) },
+      );
+    }
+  }
+
   async _confirm_project_plan(xcmd: XCommand) {
     try {
       const params = _xu.is_plain_object(xcmd?._params) ? xcmd._params : {};
@@ -25652,34 +27382,81 @@ export class XVibeModule extends XModule {
         );
       }
 
-      const readiness =
-        evaluate_xvibe_initial_planning_confirmation_readiness(draft);
-      if (!readiness._ready) {
-        return explicit_error(
-          PLANNING_INCOMPLETE,
-          "Project plan draft is not ready for confirmation.",
-          {
-            _errors: readiness._blockers.map((blocker) => blocker._id),
-            _blockers: readiness._blockers,
-            _warnings: readiness._warnings,
-            _unresolved_required_decisions: readiness._unresolved_required_decisions,
-            _summary: readiness._summary,
-            _source: stored_draft ? "conversation-draft" : "fallback-payload",
+      const draft_planner_version = read_xvibe_explicit_planner_version(
+        draft._planner_version,
+      );
+      let validation: {
+        _ok: true;
+        _draft: XVibeJsonObject;
+        _questions: XVibeJsonObject[];
+      };
+      if (draft_planner_version === "v2") {
+        const v2_validation =
+          validate_xvibe_planner_v2_confirmation_project_plan(draft);
+        if (!v2_validation._ok) {
+          return explicit_error(
+            PLANNING_INCOMPLETE,
+            "Planner V2 project plan draft is not ready for confirmation.",
+            {
+              _planner_version: "v2",
+              _recoverable: true,
+              _errors: v2_validation._errors,
+              _blockers: v2_validation._blockers,
+              _source: stored_draft ? "conversation-draft" : "fallback-payload",
+            },
+          );
+        }
+        validation = {
+          _ok: true,
+          _draft: {
+            ...draft,
+            _planning_status: "confirmed",
+            _status: "confirmed",
+            _questions: [],
+            _current_question: null,
+            _canonical_application_plan: v2_validation._plan,
+            _metadata: {
+              ...(_xu.is_plain_object(draft._metadata) ? draft._metadata : {}),
+              _planner_version: "v2",
+              _planner_strategy: "planner-v2",
+              _planner_strategy_status: "confirmed",
+              _confirmation_status: "confirmed",
+              _generation_handoff_available: true,
+            },
           },
-        );
-      }
+          _questions: [],
+        };
+      } else {
+        const readiness =
+          evaluate_xvibe_initial_planning_confirmation_readiness(draft);
+        if (!readiness._ready) {
+          return explicit_error(
+            PLANNING_INCOMPLETE,
+            "Project plan draft is not ready for confirmation.",
+            {
+              _errors: readiness._blockers.map((blocker) => blocker._id),
+              _blockers: readiness._blockers,
+              _warnings: readiness._warnings,
+              _unresolved_required_decisions: readiness._unresolved_required_decisions,
+              _summary: readiness._summary,
+              _source: stored_draft ? "conversation-draft" : "fallback-payload",
+            },
+          );
+        }
 
-      const validation = validate_project_plan_draft(readiness._normalized_plan);
-      if (!validation._ok) {
-        return explicit_error(
-          PLANNING_INCOMPLETE,
-          "Project plan draft is not ready for confirmation.",
-          {
-            _errors: validation._errors,
-            _readiness: readiness,
-            _source: stored_draft ? "conversation-draft" : "fallback-payload",
-          },
-        );
+        const v1_validation = validate_project_plan_draft(readiness._normalized_plan);
+        if (!v1_validation._ok) {
+          return explicit_error(
+            PLANNING_INCOMPLETE,
+            "Project plan draft is not ready for confirmation.",
+            {
+              _errors: v1_validation._errors,
+              _readiness: readiness,
+              _source: stored_draft ? "conversation-draft" : "fallback-payload",
+            },
+          );
+        }
+        validation = v1_validation;
       }
 
       const patch = project_plan_memory_patch({
@@ -25904,6 +27681,65 @@ export class XVibeModule extends XModule {
 
   async _sync_skills(xcmd: XCommand) {
     return this.generation_manager.syncSkills(xcmd);
+  }
+
+  async _get_runtime_skills(xcmd: XCommand) {
+    try {
+      const params =
+        _xu.is_plain_object(xcmd?._params) ? xcmd._params : {};
+      const app_id =
+        read_required_string(params._app_id, "_app_id");
+      const env =
+        read_required_string(params._env ?? DEFAULT_ENV, "_env");
+      const mode =
+        read_optional_string(params._mode, "_mode") ?? "runtime";
+      const snapshot =
+        this.generation_manager.getScopedRuntimeSkillSnapshot(app_id, env, mode);
+
+      if (!_xu.is_plain_object(snapshot)) {
+        return {
+          _ok: true,
+          _result: {
+            _app_id: app_id,
+            _env: env,
+            _mode: mode,
+            _found: false,
+            _skills: null,
+            _skills_count: 0,
+          },
+        };
+      }
+
+      const skills =
+        _xu.is_plain_object(snapshot._skills)
+          ? snapshot._skills as XVibeJsonObject
+          : {};
+
+      return {
+        _ok: true,
+        _result: {
+          _app_id: app_id,
+          _env: env,
+          _mode: mode,
+          _found: true,
+          _skills: skills,
+          _skills_count:
+            typeof snapshot._skills_count === "number"
+              ? snapshot._skills_count
+              : Array.isArray(skills._modules)
+                ? skills._modules.length
+                : 0,
+          ...(typeof snapshot._synced_at === "string"
+            ? { _synced_at: snapshot._synced_at }
+            : {}),
+        },
+      };
+    } catch (error) {
+      return explicit_error(
+        "E_XVIBE_GET_RUNTIME_SKILLS_FAILED",
+        error instanceof Error ? error.message : String(error),
+      );
+    }
   }
 
 

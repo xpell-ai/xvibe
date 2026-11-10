@@ -30,13 +30,23 @@ import {
   type XVibeInitialPlanningDecisionSummary,
 } from "./InitialPlanningConfirmationReadiness.js";
 import type {
+  XVibePlannerV2CanonicalApplicationPlan,
+  XVibePlannerV2CompiledEntity,
+  XVibePlannerV2CompiledFlow,
+  XVibePlannerV2CompiledView,
+} from "./PlannerV2Contracts.js";
+import {
+  validate_xvibe_planner_v2_canonical_application_plan,
+} from "./PlannerV2Contracts.js";
+import type {
   XVibeAppPlan,
   XVibeArtifactPlanType,
   XVibeLogicLevel,
 } from "./XVibePlanner.js";
-import type { VibeIntentPlan } from "./VibeIntentPlanner.js";
+import type { VibeIntentPlan, VibeRuntimeCapabilityRegistry } from "./VibeIntentPlanner.js";
 
 export const XVIBE_SEMANTIC_GENERATION_PLAN_VERSION = 1;
+export const XVIBE_PLANNER_V2_GENERATION_HANDOFF_VERSION = 1;
 
 export type XVibeSemanticGenerationTrait<TValue extends string = string> = {
   _value: TValue;
@@ -115,6 +125,37 @@ export type XVibeSemanticGenerationPlanResult =
     _errors: string[];
   };
 
+export type XVibePlannerV2GenerationHandoff = {
+  _type: "xvibe-planner-v2-generation-handoff";
+  _version: typeof XVIBE_PLANNER_V2_GENERATION_HANDOFF_VERSION;
+  _source: "confirmed_application_plan_v2";
+  _planner_version: "v2";
+  _confirmed_application_plan: XVibePlannerV2CanonicalApplicationPlan;
+  _starter_capability_contract: NonNullable<XVibePlannerV2CanonicalApplicationPlan["_capability_plan"]>["_starter_capability_contract"];
+  _intent: NonNullable<XVibePlannerV2CanonicalApplicationPlan["_intent"]>;
+  _concepts: XVibePlannerV2CanonicalApplicationPlan["_concepts"];
+  _capability_plan: NonNullable<XVibePlannerV2CanonicalApplicationPlan["_capability_plan"]>;
+  _decisions: XVibePlannerV2CanonicalApplicationPlan["_decisions"];
+  _entities: XVibePlannerV2CompiledEntity[];
+  _views: XVibePlannerV2CompiledView[];
+  _flows: XVibePlannerV2CompiledFlow[];
+  _modules: XVibePlannerV2CanonicalApplicationPlan["_compiled_application"]["_modules"];
+  _tracker?: XVibePlannerV2CanonicalApplicationPlan["_compiled_application"]["_tracker"];
+  _app_plan: XVibeAppPlan;
+  _intent_plan: VibeIntentPlan;
+  _warnings: string[];
+};
+
+export type XVibePlannerV2GenerationHandoffResult =
+  | {
+    _ok: true;
+    _handoff: XVibePlannerV2GenerationHandoff;
+  }
+  | {
+    _ok: false;
+    _errors: string[];
+  };
+
 function clone_json<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
@@ -153,6 +194,16 @@ function unique_by_id<T extends { _id: string }>(values: T[]): T[] {
     result.push(value);
   }
   return result;
+}
+
+function merge_string_arrays(
+  canonical: string[] | undefined,
+  fallback: string[] | undefined,
+): string[] {
+  return unique_strings([
+    ...(canonical ?? []),
+    ...(fallback ?? []),
+  ]);
 }
 
 function is_required_module(module: XVibeInitialPlanningModule): boolean {
@@ -810,6 +861,369 @@ export function normalize_xvibe_project_memory_semantic_generation_plan(
   project_memory: unknown,
 ): XVibeSemanticGenerationPlanResult | undefined {
   return read_xvibe_semantic_generation_plan_from_project_memory(project_memory);
+}
+
+function v2_artifact_types(plan: XVibePlannerV2CanonicalApplicationPlan): XVibeArtifactPlanType[] {
+  const artifacts: XVibeArtifactPlanType[] = [];
+  if (plan._compiled_application._entities.length > 0) artifacts.push("entity");
+  if (plan._compiled_application._flows.length > 0) artifacts.push("flow");
+  if (plan._compiled_application._views.length > 0) artifacts.push("view");
+  if (plan._compiled_application._modules.length > 0) artifacts.push("module-spec");
+  return artifacts.length > 0 ? artifacts : ["view"];
+}
+
+function create_planner_v2_app_plan(
+  plan: XVibePlannerV2CanonicalApplicationPlan,
+): XVibeAppPlan {
+  const artifacts = v2_artifact_types(plan);
+  return {
+    _prompt: plan._intent?._purpose ?? "",
+    _app_type:
+      plan._capability_plan?._starter_shape === "dashboard"
+        ? "dashboard"
+        : plan._capability_plan?._starter_shape === "crud"
+          ? "crud"
+          : "app",
+    _logic_level: plan._compiled_application._flows.length > 0
+      ? "flow"
+      : "none",
+    _artifacts: artifacts,
+    _requires_module: false,
+    _capabilities: [
+      "planner-v2",
+      ...(plan._capability_plan?._bindings.map((binding) => binding._capability_id) ?? []),
+    ],
+    _entity_ids: plan._compiled_application._entities.map((entity) => entity._id),
+    _view_ids: plan._compiled_application._views.map((view) => view._id),
+    _flow_ids: plan._compiled_application._flows.map((flow) => flow._id),
+    _module_ids: plan._compiled_application._modules.map((module) => module._id),
+    _reasoning: [
+      "Using confirmed Planner V2 canonical application plan as authoritative generation input.",
+    ],
+  };
+}
+
+function create_empty_runtime_capabilities(): VibeRuntimeCapabilityRegistry {
+  return {
+    _semantic_object_ids: [],
+    _module_ids: [],
+    _ops: [],
+    _module_ops: {},
+    _capability_keywords: [],
+  };
+}
+
+function create_planner_v2_intent_plan(
+  plan: XVibePlannerV2CanonicalApplicationPlan,
+  runtime_capabilities: VibeRuntimeCapabilityRegistry = create_empty_runtime_capabilities(),
+): VibeIntentPlan {
+  const artifact_types = v2_artifact_types(plan);
+  const primary_entity_id =
+    plan._compiled_application._tracker?._primary_entity_id ??
+    plan._compiled_application._entities[0]?._id;
+  const bindings = plan._capability_plan?._bindings
+    .map((binding) => {
+      const source = binding._concept_ids[0] ??
+        binding._decision_ids?.[0] ??
+        binding._capability_id;
+      return {
+        _target: binding._capability_id,
+        _source: source,
+      };
+    })
+    .filter((binding) => binding._target && binding._source) ?? [];
+  return {
+    _ir_version: 1,
+    _intent_type: "app",
+    _artifact_types: artifact_types,
+    _entities: plan._compiled_application._entities.map((entity) => ({
+      _id: entity._id,
+      _fields: Array.isArray(entity._fields)
+        ? entity._fields
+        : entity._fields_detailed?.map((field) => field._id) ?? [],
+    })),
+    _regions: [
+      "content",
+      ...(plan._compiled_application._views.length > 0 ? ["records_table"] : []),
+      ...(plan._compiled_application._tracker?._goal_tracking._enabled ? ["kpi_grid"] : []),
+    ],
+    _objects: [
+      ...(plan._compiled_application._views.length > 0 ? ["table", "form", "button"] : []),
+      ...(plan._compiled_application._tracker?._aggregations.length ? ["kpi-card"] : []),
+    ],
+    _actions: plan._compiled_application._flows.map((flow) => ({
+      _id: flow._id,
+      _type: "flow",
+      _label: flow._title ?? flow._id,
+      ...(flow._target_entity_id ?? primary_entity_id
+        ? { _entity: flow._target_entity_id ?? primary_entity_id }
+        : {}),
+      ...(flow._flow_kind ? { _op: flow._flow_kind } : {}),
+      _target_region: "content",
+    })),
+    _bindings: bindings,
+    _style: {
+      _density: "comfortable",
+      _layout: plan._capability_plan?._starter_shape === "tracker"
+        ? "dashboard"
+        : plan._capability_plan?._starter_shape,
+    },
+    _xui_objects: [],
+    _modules: [],
+    _requires_module: false,
+    _module_target: null,
+    _module_name: "",
+    _module_ops: [],
+    _module_reason: "",
+    _capabilities: [
+      "planner-v2",
+      ...(plan._capability_plan?._bindings.map((binding) => binding._capability_id) ?? []),
+    ],
+    _crud_ops: plan._compiled_application._flows
+      .flatMap((flow) =>
+        typeof flow._flow_kind === "string" ? [flow._flow_kind] : []
+      ),
+    _ui_patterns: [
+      plan._capability_plan?._starter_shape ?? "custom",
+    ],
+    _ui_keywords: plan._compiled_application._views.map((view) => view._title ?? view._id),
+    _flow_keywords: plan._compiled_application._flows.map((flow) => flow._title ?? flow._id),
+    _entity_keywords: [
+      ...plan._compiled_application._entities.map((entity) => entity._title ?? entity._id),
+      ...plan._concepts.map((concept) => concept._label),
+    ],
+    _runtime_capabilities: runtime_capabilities,
+  };
+}
+
+export function create_xvibe_planner_v2_generation_handoff(input: {
+  _confirmed_application_plan: XVibePlannerV2CanonicalApplicationPlan;
+  _runtime_capabilities?: VibeRuntimeCapabilityRegistry;
+}): XVibePlannerV2GenerationHandoffResult {
+  const validation =
+    validate_xvibe_planner_v2_canonical_application_plan(
+      input._confirmed_application_plan,
+    );
+  if (!validation._ok) {
+    return {
+      _ok: false,
+      _errors: validation._errors,
+    };
+  }
+  const plan = validation._value;
+  const errors: string[] = [];
+  if (!plan._intent) errors.push("planner_v2_confirmed_intent_missing");
+  if (!plan._capability_plan) errors.push("planner_v2_confirmed_capability_plan_missing");
+  if (
+    plan._readiness._status !== "confirmed" &&
+    plan._readiness._status !== "ready_for_confirmation"
+  ) {
+    errors.push("planner_v2_confirmed_readiness_invalid");
+  }
+  if (plan._readiness._ready !== true) errors.push("planner_v2_confirmed_not_ready");
+  if (plan._compiled_application._entities.length === 0) {
+    errors.push("planner_v2_confirmed_entities_missing");
+  }
+  if (plan._compiled_application._views.length === 0) {
+    errors.push("planner_v2_confirmed_views_missing");
+  }
+  if (errors.length > 0) {
+    return {
+      _ok: false,
+      _errors: errors,
+    };
+  }
+
+  const app_plan = create_planner_v2_app_plan(plan);
+  const intent_plan = create_planner_v2_intent_plan(
+    plan,
+    input._runtime_capabilities,
+  );
+  return {
+    _ok: true,
+    _handoff: {
+      _type: "xvibe-planner-v2-generation-handoff",
+      _version: XVIBE_PLANNER_V2_GENERATION_HANDOFF_VERSION,
+      _source: "confirmed_application_plan_v2",
+      _planner_version: "v2",
+      _confirmed_application_plan: clone_json(plan),
+      _starter_capability_contract: clone_json(
+        plan._capability_plan!._starter_capability_contract,
+      ),
+      _intent: clone_json(plan._intent!),
+      _concepts: clone_json(plan._concepts),
+      _capability_plan: clone_json(plan._capability_plan!),
+      _decisions: clone_json(plan._decisions),
+      _entities: clone_json(plan._compiled_application._entities),
+      _views: clone_json(plan._compiled_application._views),
+      _flows: clone_json(plan._compiled_application._flows),
+      _modules: clone_json(plan._compiled_application._modules),
+      ...(plan._compiled_application._tracker
+        ? { _tracker: clone_json(plan._compiled_application._tracker) }
+        : {}),
+      _app_plan: app_plan,
+      _intent_plan: intent_plan,
+      _warnings: clone_json(plan._readiness._warnings.map((warning) => warning._id)),
+    },
+  };
+}
+
+export function normalize_xvibe_confirmed_v2_plan_for_generation(
+  raw_plan: unknown,
+): XVibePlannerV2GenerationHandoffResult {
+  if (!_xu.is_plain_object(raw_plan)) {
+    return {
+      _ok: false,
+      _errors: ["planner_v2_confirmed_plan_missing"],
+    };
+  }
+  return create_xvibe_planner_v2_generation_handoff({
+    _confirmed_application_plan: raw_plan as XVibePlannerV2CanonicalApplicationPlan,
+  });
+}
+
+export function read_xvibe_planner_v2_generation_handoff_from_project_memory(
+  project_memory: unknown,
+): XVibePlannerV2GenerationHandoffResult | undefined {
+  if (!_xu.is_plain_object(project_memory)) return undefined;
+  if (project_memory._confirmed_planner_version !== "v2") return undefined;
+
+  if (_xu.is_plain_object(project_memory._planner_v2_generation_handoff)) {
+    const raw =
+      project_memory._planner_v2_generation_handoff as Partial<XVibePlannerV2GenerationHandoff>;
+    if (
+      raw._type === "xvibe-planner-v2-generation-handoff" &&
+      raw._version === XVIBE_PLANNER_V2_GENERATION_HANDOFF_VERSION &&
+      raw._planner_version === "v2" &&
+      _xu.is_plain_object(raw._confirmed_application_plan)
+    ) {
+      return create_xvibe_planner_v2_generation_handoff({
+        _confirmed_application_plan:
+          raw._confirmed_application_plan as XVibePlannerV2CanonicalApplicationPlan,
+      });
+    }
+    if (_xu.is_plain_object(project_memory._confirmed_application_plan_v2)) {
+      return normalize_xvibe_confirmed_v2_plan_for_generation(
+        project_memory._confirmed_application_plan_v2,
+      );
+    }
+    return {
+      _ok: false,
+      _errors: ["planner_v2_generation_handoff_invalid"],
+    };
+  }
+
+  if (!_xu.is_plain_object(project_memory._confirmed_application_plan_v2)) {
+    return {
+      _ok: false,
+      _errors: ["planner_v2_confirmed_plan_missing"],
+    };
+  }
+  return normalize_xvibe_confirmed_v2_plan_for_generation(
+    project_memory._confirmed_application_plan_v2,
+  );
+}
+
+export function planner_v2_generation_handoff_prompt_lines(
+  handoff: XVibePlannerV2GenerationHandoff | undefined,
+): string[] {
+  if (!handoff) return [];
+  const prompt_payload = {
+    _type: handoff._type,
+    _planner_version: handoff._planner_version,
+    _source: handoff._source,
+    _starter_shape: handoff._capability_plan._starter_shape,
+    _purpose: handoff._intent._purpose,
+    _concepts: handoff._concepts,
+    _capability_plan: handoff._capability_plan,
+    _entities: handoff._entities,
+    _views: handoff._views,
+    _flows: handoff._flows,
+    _tracker: handoff._tracker,
+  };
+  return [
+    "Confirmed Planner V2 canonical application plan is authoritative.",
+    "Use the confirmed V2 compiled application proposal; do not reinterpret the original prompt.",
+    "Do not run V1 semantic grammar or substitute unrelated domain concepts.",
+    JSON.stringify(prompt_payload),
+  ];
+}
+
+export function merge_xvibe_planner_v2_generation_handoff_into_intent_plan(
+  canonical: VibeIntentPlan,
+  handoff: XVibePlannerV2GenerationHandoff | undefined,
+): VibeIntentPlan {
+  if (!handoff) return canonical;
+  return {
+    ...canonical,
+    _intent_type: handoff._intent_plan._intent_type,
+    _artifact_types: merge_string_arrays(
+      handoff._intent_plan._artifact_types,
+      canonical._artifact_types,
+    ),
+    _entities: merge_arrays_by_id(
+      handoff._intent_plan._entities,
+      canonical._entities,
+    ),
+    _regions: merge_string_arrays(
+      handoff._intent_plan._regions,
+      canonical._regions,
+    ),
+    _objects: merge_string_arrays(
+      handoff._intent_plan._objects,
+      canonical._objects,
+    ),
+    _actions: merge_arrays_by_id(
+      handoff._intent_plan._actions,
+      canonical._actions,
+    ),
+    _bindings: merge_bindings(
+      handoff._intent_plan._bindings,
+      canonical._bindings,
+    ),
+    _style: {
+      ...canonical._style,
+      ...handoff._intent_plan._style,
+    },
+    _modules: merge_string_arrays(
+      handoff._intent_plan._modules,
+      canonical._modules,
+    ),
+    _requires_module:
+      handoff._intent_plan._requires_module || canonical._requires_module,
+    _module_target: handoff._intent_plan._module_target ?? canonical._module_target,
+    _module_name: handoff._intent_plan._module_name ?? canonical._module_name,
+    _module_ops: merge_string_arrays(
+      handoff._intent_plan._module_ops,
+      canonical._module_ops,
+    ),
+    _module_reason:
+      handoff._intent_plan._module_reason || canonical._module_reason,
+    _capabilities: merge_string_arrays(
+      handoff._intent_plan._capabilities,
+      canonical._capabilities,
+    ),
+    _crud_ops: merge_string_arrays(
+      handoff._intent_plan._crud_ops,
+      canonical._crud_ops,
+    ),
+    _ui_patterns: merge_string_arrays(
+      handoff._intent_plan._ui_patterns,
+      canonical._ui_patterns,
+    ),
+    _ui_keywords: merge_string_arrays(
+      handoff._intent_plan._ui_keywords,
+      canonical._ui_keywords,
+    ),
+    _flow_keywords: merge_string_arrays(
+      handoff._intent_plan._flow_keywords,
+      canonical._flow_keywords,
+    ),
+    _entity_keywords: merge_string_arrays(
+      handoff._intent_plan._entity_keywords,
+      canonical._entity_keywords,
+    ),
+  };
 }
 
 function merge_arrays_by_id<T extends { _id?: string }>(
