@@ -481,4 +481,4 @@ export interface XVibeIntentEngineResponse {
   _duration_ms?: number;
 }
 
-export  { type VibeKnowledgeSelection, type VibeSkillDocument } from "./VibeKnowledgeSelector";
+export  { type VibeKnowledgeSelection, type VibeSkillDocument } from "./VibeKnowledgeSelector.js";

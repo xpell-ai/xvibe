@@ -1,13 +1,16 @@
 {
   "name": "@xpell/vibe",
-  "version": "2.0.7",
+  "version": "2.0.8",
   "publishConfig": {
     "access": "public"
   },
   "description": "XVibe server-side generation, planning, intent, and structured editing module for Xpell.",
   "files": [
     "dist",
-    "docs"
+    "docs",
+    "readme.md",
+    "license.md",
+    "CHANGELOG.md"
   ],
   "exports": {
     ".": {
@@ -108,7 +111,7 @@
     ]
   },
   "author": "Tamir Fridman <fridman.tamir@gmail.com> (https://github.com/fridman-tamir)",
-  "license": "MIT",
+  "license": "PolyForm-Noncommercial-1.0.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/xpell-ai/xvibe.git"
