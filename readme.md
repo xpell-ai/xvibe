@@ -1,5 +1,12 @@
 # @xpell/vibe
 
+## 2.0.8 release candidate
+
+Target publication date: **13 November 2026**; this candidate is not published.
+Use the coordinated 2.0.8 runtime dependencies. See [CHANGELOG](./CHANGELOG.md).
+The controlling license is [PolyForm Noncommercial 1.0.0](./license.md),
+not MIT; the separate community-license document remains a draft.
+
 XVibe is the server-side generation, planning, intent, and structured editing module for Xpell.
 
 It provides the `xvibe` XModule used by Vibe-enabled Xpell servers for application generation, planning flows, Project Memory-aware guidance, conversation state, artifact execution, and deterministic structured view editing.
