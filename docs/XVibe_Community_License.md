@@ -1,6 +1,7 @@
 # XPell Community License 1.0 (Draft)
 
-XVibe is distributed under the XPell Community License 1.0 (Draft).
+> Historical proposal. This draft is retained in the source repository for
+> reference. The [MIT License](../license.md) governs XVibe starting with 2.0.9.
 
 This document is an unreviewed license draft and is not legal advice.
 

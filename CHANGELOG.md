@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.0.9] — Unreleased
+
+- License `@xpell/vibe` under the MIT License starting with this release and
+  retain the existing Aime Technologies Ltd. copyright notice from the
+  originating XNode source.
+- Align the package metadata and README with the MIT license. Retain the
+  historical Community License draft in the source repository and omit it from
+  the package.
+- Keep the existing runtime, exports, and dependency declarations.
+
+Previously published versions retain their original license terms.
+
 ## [2.0.8] — 2026-11-13 (unreleased candidate)
 
 - Coordinate XVibe and its Node Core/Core dependencies with the 2.0.8 runtime.

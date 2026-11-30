@@ -1,11 +1,9 @@
 # @xpell/vibe
 
-## 2.0.8 release candidate
+## Unreleased 2.0.9
 
-Target publication date: **13 November 2026**; this candidate is not published.
-Use the coordinated 2.0.8 runtime dependencies. See [CHANGELOG](./CHANGELOG.md).
-The controlling license is [PolyForm Noncommercial 1.0.0](./license.md),
-not MIT; the separate community-license document remains a draft.
+This release uses the [MIT License](./license.md). See the
+[changelog](./CHANGELOG.md) for the scope of the license change.
 
 XVibe is the server-side generation, planning, intent, and structured editing module for Xpell.
 
@@ -13,9 +11,10 @@ It provides the `xvibe` XModule used by Vibe-enabled Xpell servers for applicati
 
 ## Status
 
-`@xpell/vibe` is distributed as a separate package from `@xpell/node`.
-
-Generic Xpell servers can use `@xpell/node` without installing or loading XVibe. Vibe-enabled products install this package directly and compose it explicitly:
+`@xpell/vibe` is distributed as a separate package and is a runtime
+dependency of the full `@xpell/node` distribution. XNode uses it for Planning.
+Applications that use the `xvibe` module declare `@xpell/vibe` directly and
+register `XVibeModule` explicitly:
 
 ```ts
 import { XNode } from "@xpell/node";
@@ -48,55 +47,25 @@ XVibe is not:
 - a browser UI runtime;
 - a database;
 - a replacement for `@xpell/node`;
-- a standalone app host;
-- an implicit dependency of generic Xpell servers.
+- a standalone app host.
 
 ## Package Usage
 
-Install it in Vibe-enabled server projects:
+For local 2.0.9 development, use the coordinated Xpell workspace packages.
+After 2.0.9 is available, Vibe-enabled server projects can install it with:
 
 ```bash
-pnpm add @xpell/vibe
+pnpm add @xpell/vibe@2.0.9
 ```
 
-Then register `XVibeModule` explicitly with `XNode.start({ _modules })`.
-
-Applications that do not need Vibe should not install this package.
+Register `XVibeModule` with `XNode.start({ _modules })` as shown above.
 
 ## Licensing
 
-The basic license for `@xpell/vibe` is:
-
-- [PolyForm Noncommercial License 1.0.0](./license.md)
-
-There is also a draft XPell community license document:
-
-- [XPell Community License 1.0 Draft](./docs/XVibe_Community_License.md)
-
-The community license file is a draft only. It is not legal advice and should be reviewed by qualified counsel before production use.
-
-## Practical License Summary
-
-The intended product direction is:
-
-> Free to build with. Not free to build a competitor.
-
-The community-license draft is intended to allow building ordinary applications with XVibe, including commercial applications, while prohibiting redistribution of XVibe itself, hosted development services, and competing developer platforms without a commercial license.
-
-Until a final community license is adopted, the controlling package license is the license file shipped with this package.
-
-## Commercial Licensing
-
-Uses not permitted by the package license require a separate commercial license from XPell.
-
-Examples that may require commercial licensing include:
-
-- redistributing XVibe;
-- embedding XVibe into another developer product;
-- offering XVibe or XVibe-derived developer-tool functionality as a hosted service;
-- building a competing application builder, vibe-coding platform, AI coding tool, SDK, framework, IDE, agent-building platform, or visual development tool using XVibe.
-
-Contact XPell for commercial licensing terms.
+The [MIT License](./license.md) applies starting with `@xpell/vibe@2.0.9`.
+Keep the copyright and permission notices with redistributed copies or
+substantial portions. Previously published versions retain the terms in their
+own artifacts. The published 2.0.8 package uses PolyForm Noncommercial 1.0.0.
 
 ## Development
 
