@@ -1,5 +1,9 @@
 # Changelog
 
+## [2.1.0] — Unreleased candidate
+
+Carries the reviewed MIT-licensed XVibe source and aligns its Core and Node Core dependencies.
+
 ## [2.0.9] — Unreleased
 
 - License `@xpell/vibe` under the MIT License starting with this release and
